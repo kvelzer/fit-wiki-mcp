@@ -9,6 +9,7 @@ from urllib.parse import parse_qs, urljoin, urlsplit
 import requests
 from bs4 import BeautifulSoup
 
+from . import __version__
 from .config import Config
 from .errors import WikiError
 from .urls import page_id, same_origin
@@ -26,7 +27,11 @@ class Response:
 
 
 def html_state(text: str) -> str:
-    if re.search(r'ACT["\s]*[:=]\s*["\']notFound', text) or "mode_notfound" in text:
+    if (
+        re.search(r'ACT["\s]*[:=]\s*["\']notFound', text)
+        or "mode_notfound" in text
+        or re.search(r'<body\b[^>]*\bclass=["\'][^"\']*\bnotFound\b', text)
+    ):
         return "missing"
     if re.search(r'ACT["\s]*[:=]\s*["\']denied', text) or "mode_denied" in text:
         return "login" if re.search(r'id=["\']dw__login["\']', text) else "denied"
@@ -82,7 +87,7 @@ class WikiClient:
     def __init__(self, config: Config, session: requests.Session | None = None):
         self.config = config
         self.session = session or requests.Session()
-        self.session.headers.update({"User-Agent": "curl/8.5.0 fitwiki-mcp/0.1"})
+        self.session.headers.update({"User-Agent": f"fitwiki-mcp/{__version__}"})
         self.lock = threading.RLock()
         self.authenticated = False
         self._last_request = 0.0

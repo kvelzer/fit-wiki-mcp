@@ -64,13 +64,13 @@ Generátor jen vypíše konfiguraci; fragment sluč se stávající konfigurací
 | `get_comments(page_id, author?, comment_id?, cursor?, limit?, max_chars?, refresh?)` | Komentáře včetně autora, data, odpovědí, skrytého obsahu a příloh |
 | `search(query, course_id?, cursor?, limit?, refresh?)` | Wiki fulltext a již získané přepisy; bez předmětu studijní namespace `škola` |
 | `download_attachment(attachment_id, refresh?)` | Originál přílohy v soukromém lokálním úložišti |
-| `read_attachment(attachment_id, page?, mode?, max_chars?, cursor?)` | Jedna strana PDF/obrázek: uložený přepis, nativní text nebo lokální OCR |
+| `read_attachment(attachment_id, page?, mode?, max_chars?, cursor?, end_page?)` | PDF (jedna strana či nativní rozsah až 20 stran), obrázek nebo UTF-8 text: přepis, nativní text nebo lokální OCR |
 | `get_material_image(attachment_id, page?, region?)` | Skutečný obrazový blok MCP pro model klienta, plus hash originálu |
 | `save_transcription(attachment_id, page, text, source_hash, model?, partial?)` | Uložení neověřeného přepisu modelu lokálně pro další čtení/hledání |
 
 Začni `list_courses(query="BI-DBS")`, použij vrácené `course_id` v `get_course_index`, vyber sekci a načti stránku či přílohu z vráceného odkazu. Identifikátory předávej přesně, například `škola:předměty:bi-dbs`; neodvozuj URL jen ze zkratky.
 
-Seznamy vracejí `next_cursor`, dlouhý text rovněž. Kurzor je vázaný na dotaz, obsah a proces serveru; po restartu či změně obsahu začni znovu bez něj. `read_attachment` používá čísla stran od 1 a vrací `next_page`. `mode` je `auto`, `native` nebo `local_ocr`.
+Seznamy vracejí `next_cursor`, dlouhý text rovněž. Kurzor je vázaný na dotaz, obsah a proces serveru; po restartu či změně obsahu začni znovu bez něj. `read_attachment` používá čísla stran od 1, podporuje i rozsah `page..end_page` (nejvýše 20 stran pro nativní PDF), čte rovněž UTF-8 textové/zdrojové přílohy a vrací `next_page`. `mode` je `auto`, `native` nebo `local_ocr`.
 
 Fulltext přijímá běžná slova a uvozované fráze, nikoliv operátory pro změnu namespace. Vlastní index předmětu se prohledává zvlášť, protože jej wiki namespace filtr nezahrnuje. Výsledek rozlišuje `wiki_fulltext`, `course_index` a `local_transcription`. Pole `metadata.partial` upozorňuje, že OCR index pokrývá jen již zpracované materiály a úplnost cizího wiki indexu nelze zaručit.
 

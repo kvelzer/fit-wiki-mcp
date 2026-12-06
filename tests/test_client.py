@@ -131,7 +131,29 @@ def test_network_failure_is_secret_free(monkeypatch):
 
 def test_http_200_not_found_and_denied_states():
     assert html_state('<script>JSINFO={"ACT":"notFound"}</script>') == "missing"
+    assert (
+        html_state(
+            '<body class="paper dokuwiki mode_show tpl_bootstrap3 loggedIn notFound"><h1>Stránka neexistuje</h1></body>'
+        )
+        == "missing"
+    )
+    assert html_state('<body class="dokuwiki mode_show"><p>Error notFound</p></body>') == "ok"
     assert html_state('<div class="mode_denied"></div>') == "denied"
+
+
+def test_http_200_bootstrap3_missing_page_raises_not_found():
+    c, _ = client(
+        [
+            Response(
+                '<body class="dokuwiki mode_show tpl_bootstrap3 notFound"><div class="page"><h1>Missing</h1></div></body>'
+            )
+        ]
+    )
+    c.authenticated = True
+    with pytest.raises(WikiError, match="NOT_FOUND"):
+        c.get("https://fit-wiki.cz/_export/xhtml/škola/předměty/bi-test/missing")
+    assert c.session.headers["User-Agent"].startswith("fitwiki-mcp/")
+    assert "curl" not in c.session.headers["User-Agent"]
 
 
 @pytest.mark.parametrize(

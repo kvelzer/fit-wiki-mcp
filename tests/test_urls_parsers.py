@@ -113,3 +113,35 @@ def test_duplicate_heading_titles_select_by_identity_not_name():
     )
     text = section_markdown(page["markdown"], page["sections"], "second")
     assert "second content" in text and "first content" not in text
+
+
+def test_empty_headings_do_not_corrupt_title_or_section_offsets():
+    html = (
+        '<div class="dokuwiki"><div class="page">'
+        '<div class="dw-page-icons"><a href="https://twitter.com/share">Share</a></div>'
+        "<h4></h4>"
+        '<h1 id="main">Real Title</h1><p>Intro</p>'
+        "<h3>   </h3>"
+        '<h2 id="first">First</h2><p>first body</p>'
+        '<h2 id="second">Second</h2><p>second body</p>'
+        "</div></div>"
+    )
+    page = parse_page(html, "https://fit-wiki.cz/škola/test", "škola:test")
+    assert page["title"] == "Real Title"
+    assert [s["section_id"] for s in page["sections"]] == ["main", "first", "second"]
+    assert "twitter.com" not in page["markdown"]
+    second = section_markdown(page["markdown"], page["sections"], "second")
+    assert "second body" in second and "first body" not in second
+
+
+def test_parse_search_extracts_bootstrap3_snippet_class():
+    html = (
+        '<div class="search_fulltextresult"><div class="search_results">'
+        '<div class="search_fullpage_result">'
+        '<a class="wikilink1" href="/škola/předměty/bi-test/exam">Exam</a>'
+        '<div class="snippet">Matched <strong class="search_hit">zkouška</strong> text</div>'
+        "</div></div></div>"
+    )
+    results = parse_search(html, "https://fit-wiki.cz/doku.php", "škola:předměty:bi-test")
+    assert len(results) == 1
+    assert results[0]["snippet"] == "Matched zkouška text"

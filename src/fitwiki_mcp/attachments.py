@@ -19,6 +19,62 @@ from .errors import WikiError
 from .urls import media_id, media_url, page_url
 
 Image.MAX_IMAGE_PIXELS = 20_000_000
+CHILD_ENV_BLOCKLIST_PREFIXES = ("FITWIKI_", "COURSES_")
+TEXT_EXTENSIONS = {
+    ".txt",
+    ".md",
+    ".markdown",
+    ".rst",
+    ".csv",
+    ".tsv",
+    ".json",
+    ".yaml",
+    ".yml",
+    ".xml",
+    ".sql",
+    ".py",
+    ".c",
+    ".h",
+    ".cc",
+    ".cpp",
+    ".hpp",
+    ".java",
+    ".js",
+    ".ts",
+    ".sh",
+    ".bash",
+    ".tex",
+    ".bib",
+    ".ini",
+    ".cfg",
+    ".toml",
+    ".log",
+    ".html",
+    ".css",
+}
+TEXT_CONTENT_TYPES = {
+    "application/json",
+    "application/xml",
+    "application/javascript",
+    "application/x-sh",
+    "application/sql",
+}
+
+
+def _detect_plain_text(ident: str, content_type: str, body: bytes) -> str | None:
+    base_type = (content_type or "").split(";")[0].strip().lower()
+    ext = Path(ident.split(":")[-1]).suffix.lower()
+    if not (
+        base_type.startswith("text/") or base_type in TEXT_CONTENT_TYPES or ext in TEXT_EXTENSIONS
+    ):
+        return None
+    if b"\x00" in body:
+        return None
+    try:
+        body.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+    return base_type if base_type.startswith("text/") else "text/plain"
 
 
 class Attachments:
@@ -45,7 +101,11 @@ class Attachments:
                         mime = Image.MIME.get(image.format, response.content_type)
                     suffix = ".img"
                 except (UnidentifiedImageError, OSError, Image.DecompressionBombError):
-                    mime, suffix = response.content_type or "application/octet-stream", ".bin"
+                    text_mime = _detect_plain_text(ident, response.content_type, response.body)
+                    if text_mime:
+                        mime, suffix = text_mime, ".txt"
+                    else:
+                        mime, suffix = response.content_type or "application/octet-stream", ".bin"
             path = self.root / (digest + suffix)
             if path.is_symlink():
                 raise WikiError("STORAGE_ERROR", "Refused symbolic-link media file.")
@@ -89,6 +149,12 @@ class Attachments:
         limiter = shutil.which("prlimit")
         if limiter:
             command = [limiter, "--as=1073741824", "--fsize=16777216", "--cpu=40", "--", *command]
+        child_env = {
+            key: value
+            for key, value in os.environ.items()
+            if not key.startswith(CHILD_ENV_BLOCKLIST_PREFIXES)
+        }
+        child_env["OMP_THREAD_LIMIT"] = "1"
         with tempfile.TemporaryFile(dir=self.root) as output:
             try:
                 result = subprocess.run(
@@ -97,7 +163,7 @@ class Attachments:
                     stderr=subprocess.DEVNULL,
                     timeout=max(0.1, timeout),
                     check=False,
-                    env={**os.environ, "OMP_THREAD_LIMIT": "1"},
+                    env=child_env,
                 )
             except subprocess.TimeoutExpired:
                 raise WikiError(
@@ -128,12 +194,12 @@ class Attachments:
             raise WikiError("INVALID_ARGUMENT", "page must be a positive, one-based page number.")
         if material["mime_type"] == "application/pdf":
             pages = self.pdf_pages(path)
-        elif material["mime_type"].startswith("image/"):
+        elif material["mime_type"].startswith(("image/", "text/")):
             pages = 1
         else:
             raise WikiError(
                 "UNSUPPORTED_MEDIA",
-                "Reading/rendering supports PDF and images; other attachments can only be downloaded.",
+                "Reading supports PDF, image and UTF-8 plain-text attachments; other attachments can only be downloaded.",
             )
         if page > pages:
             raise WikiError(
@@ -143,6 +209,11 @@ class Attachments:
 
     def _render(self, material: dict, page: int) -> Image.Image:
         path, _ = self._page_check(material, page)
+        if material["mime_type"].startswith("text/"):
+            raise WikiError(
+                "UNSUPPORTED_MEDIA",
+                "Image rendering supports PDF and image attachments; use read_attachment for plain text.",
+            )
         try:
             if material["mime_type"] == "application/pdf":
                 with tempfile.TemporaryDirectory(dir=self.root) as directory:
@@ -229,7 +300,7 @@ class Attachments:
         return self.transcripts / f"{key}.json"
 
     def engine_profile(self, method: str) -> dict | None:
-        if method == "client_transcription":
+        if method in {"client_transcription", "plain_text"}:
             return None
         executable = "tesseract" if method == "local_ocr" else "pdftotext"
         binary = shutil.which(executable)
@@ -260,9 +331,9 @@ class Attachments:
             "parser_version": 1,
         }
 
-    def save_transcription(
+    def _write_transcription(
         self,
-        value: str,
+        material: dict,
         page: int,
         text: str,
         source_hash: str,
@@ -276,10 +347,8 @@ class Attachments:
             raise WikiError("INVALID_ARGUMENT", "Transcription must contain 1..100000 characters.")
         if model and len(model) > 200:
             raise WikiError("INVALID_ARGUMENT", "Model label is too long.")
-        if method not in {"client_transcription", "local_ocr", "native_text"}:
+        if method not in {"client_transcription", "local_ocr", "native_text", "plain_text"}:
             raise WikiError("INVALID_ARGUMENT", "Invalid transcription method.")
-        material = self.download(value)
-        self._page_check(material, page)
         if not hmac_equal(source_hash, material["source_hash"]):
             raise WikiError(
                 "SOURCE_CHANGED",
@@ -297,9 +366,13 @@ class Attachments:
             "verified": False,
             "profile": self.engine_profile(method),
             "updated_at": time.time(),
-            "warnings": [
-                "Machine/client transcription is unverified; compare with the original, particularly mathematical symbols and handwriting."
-            ]
+            "warnings": (
+                []
+                if method == "plain_text"
+                else [
+                    "Machine/client transcription is unverified; compare with the original, particularly mathematical symbols and handwriting."
+                ]
+            )
             + (warnings or []),
         }
         path = self._transcription_path(material["attachment_id"], source_hash, page)
@@ -313,6 +386,31 @@ class Attachments:
                 return result
         atomic_json(path, result)
         return result
+
+    def save_transcription(
+        self,
+        value: str,
+        page: int,
+        text: str,
+        source_hash: str,
+        *,
+        method: str = "client_transcription",
+        model: str | None = None,
+        partial: bool = False,
+        warnings: list[str] | None = None,
+    ) -> dict:
+        material = self.download(value)
+        self._page_check(material, page)
+        return self._write_transcription(
+            material,
+            page,
+            text,
+            source_hash,
+            method=method,
+            model=model,
+            partial=partial,
+            warnings=warnings,
+        )
 
     @staticmethod
     def _load_transcription(path: Path) -> dict | None:
@@ -331,6 +429,41 @@ class Attachments:
         except (ValueError, OSError):
             return None
 
+    def _extract_pdf_native_page(
+        self, path: Path, page: int, *, timeout: float = 10
+    ) -> tuple[str, bool, list[str]]:
+        text = (
+            self._run(
+                [
+                    "pdftotext",
+                    "-f",
+                    str(page),
+                    "-l",
+                    str(page),
+                    "-layout",
+                    str(path),
+                    "-",
+                ],
+                timeout=min(10.0, timeout),
+            )
+            .decode("utf-8", errors="replace")
+            .strip()
+        )
+        # Raster presence must be visible even when the page has a few native characters.
+        raster = self._run(
+            ["pdfimages", "-f", str(page), "-l", str(page), "-list", str(path)],
+            timeout=min(5.0, timeout),
+        ).decode("utf-8", errors="replace")
+        has_images = bool(re.search(r"^\s*\d+\s+\d+\s+image\b", raster, re.M))
+        warnings = (
+            [
+                "This page contains raster images as well as any extracted text; inspect with get_material_image for omitted content."
+            ]
+            if has_images
+            else []
+        )
+        return text, has_images, warnings
+
     def read(
         self,
         value: str,
@@ -338,6 +471,7 @@ class Attachments:
         mode: str = "auto",
         max_chars: int = 20000,
         cursor: str | None = None,
+        end_page: int | None = None,
     ) -> dict:
         if mode not in {"auto", "native", "local_ocr"} or not 100 <= max_chars <= 30000:
             raise WikiError(
@@ -346,6 +480,143 @@ class Attachments:
             )
         material = self.download(value)
         path, pages = self._page_check(material, page)
+        if end_page is not None:
+            if end_page < page:
+                raise WikiError(
+                    "INVALID_ARGUMENT", "end_page must be greater than or equal to page."
+                )
+            if end_page > pages:
+                raise WikiError(
+                    "INVALID_ARGUMENT", "Requested end_page exceeds this material's page count."
+                )
+            if end_page - page + 1 > 20:
+                raise WikiError(
+                    "INVALID_ARGUMENT", "At most 20 pages may be read in a single call."
+                )
+
+        if material["mime_type"].startswith("text/"):
+            if mode == "local_ocr":
+                raise WikiError(
+                    "INVALID_ARGUMENT",
+                    "local_ocr is only supported for PDF and image attachments.",
+                )
+            text = path.read_text(encoding="utf-8", errors="replace")
+            if text.strip() and len(text) <= 100000:
+                self._write_transcription(
+                    material, 1, text, material["source_hash"], method="plain_text"
+                )
+            chunks = [text[i : i + max_chars] for i in range(0, len(text), max_chars)]
+            selected, next_cursor = self.service.paginate(
+                chunks, f"attachment:{material['source_hash']}:1:{max_chars}", cursor, 1
+            )
+            return {
+                **material,
+                "page": 1,
+                "end_page": 1,
+                "page_count": 1,
+                "text": selected[0] if selected else "",
+                "total_chars": len(text),
+                "method": "plain_text",
+                "status": "complete",
+                "next_cursor": next_cursor,
+                "next_page": None,
+                "needs_vision": False,
+                "warnings": [],
+            }
+
+        if end_page is not None and end_page > page:
+            if mode == "local_ocr":
+                raise WikiError(
+                    "INVALID_ARGUMENT",
+                    "local_ocr runs one page at a time; omit end_page or set end_page=page.",
+                )
+            if not self.worker.acquire(blocking=False):
+                raise WikiError(
+                    "BUSY", "Another render/OCR is running; retry later.", retryable=True
+                )
+            try:
+                deadline = time.monotonic() + 45
+                parts: list[str] = []
+                methods: set[str] = set()
+                vision_pages: list[int] = []
+                blank_pages: list[int] = []
+                warnings: list[str] = []
+                profiles: dict[str, dict | None] = {}
+                for current_page in range(page, end_page + 1):
+                    key = self._transcription_path(
+                        material["attachment_id"], material["source_hash"], current_page
+                    )
+                    existing = self._load_transcription(key)
+                    if (
+                        mode == "auto"
+                        and existing
+                        and not existing.get("partial")
+                        and existing.get("profile")
+                        == profiles.setdefault(
+                            existing["method"], self.engine_profile(existing["method"])
+                        )
+                    ):
+                        page_text = existing["text"]
+                        methods.add(existing["method"])
+                        if existing["method"] == "local_ocr" or any(
+                            "raster images" in w for w in existing.get("warnings", [])
+                        ):
+                            vision_pages.append(current_page)
+                    else:
+                        remaining = max(0.1, deadline - time.monotonic())
+                        page_text, has_images, page_warnings = self._extract_pdf_native_page(
+                            path, current_page, timeout=remaining
+                        )
+                        methods.add("native_text")
+                        if has_images:
+                            vision_pages.append(current_page)
+                        if page_text:
+                            if len(page_text) <= 100000:
+                                self._write_transcription(
+                                    material,
+                                    current_page,
+                                    page_text,
+                                    material["source_hash"],
+                                    method="native_text",
+                                    warnings=page_warnings,
+                                )
+                        else:
+                            blank_pages.append(current_page)
+                            vision_pages.append(current_page)
+                            page_text = "[No native text on this page; use get_material_image or single-page local_ocr]"
+                    parts.append(f"--- Page {current_page} ---\n{page_text}")
+            finally:
+                self.worker.release()
+            combined = "\n\n".join(parts)
+            if vision_pages:
+                unique_vision = sorted(set(vision_pages))
+                warnings.append(
+                    f"Pages {', '.join(str(p) for p in unique_vision)} contain raster images, OCR text, or no native text; inspect with get_material_image or single-page read_attachment."
+                )
+            chunks = [combined[i : i + max_chars] for i in range(0, len(combined), max_chars)]
+            selected, next_cursor = self.service.paginate(
+                chunks,
+                f"attachment:{material['source_hash']}:{page}-{end_page}:{max_chars}",
+                cursor,
+                1,
+            )
+            method_label = next(iter(methods)) if len(methods) == 1 else "mixed"
+            all_blank = len(blank_pages) == (end_page - page + 1)
+            return {
+                **material,
+                "page": page,
+                "end_page": end_page,
+                "page_count": pages,
+                "text": selected[0] if selected else "",
+                "total_chars": len(combined),
+                "method": method_label,
+                "status": "needs_vision" if all_blank else "complete",
+                "next_cursor": next_cursor,
+                "next_page": end_page + 1 if end_page < pages else None,
+                "needs_vision": bool(vision_pages),
+                "warnings": warnings,
+            }
+
         key = self._transcription_path(material["attachment_id"], material["source_hash"], page)
         existing = self._load_transcription(key)
         if (
@@ -362,36 +633,20 @@ class Attachments:
                 )
             try:
                 deadline = time.monotonic() + 45
-                text, method, warnings = "", "native_text", []
+                text, method, warnings, has_images = "", "native_text", [], False
                 if material["mime_type"] == "application/pdf" and mode != "local_ocr":
-                    text = (
-                        self._run(
-                            [
-                                "pdftotext",
-                                "-f",
-                                str(page),
-                                "-l",
-                                str(page),
-                                "-layout",
-                                str(path),
-                                "-",
-                            ],
-                            timeout=10,
-                        )
-                        .decode("utf-8", errors="replace")
-                        .strip()
+                    text, has_images, warnings = self._extract_pdf_native_page(
+                        path, page, timeout=max(0.1, deadline - time.monotonic())
                     )
-                    # Raster presence must be visible even when the page has a few native characters.
-                    raster = self._run(
-                        ["pdfimages", "-f", str(page), "-l", str(page), "-list", str(path)],
-                        timeout=5,
-                    ).decode("utf-8", errors="replace")
-                    has_images = bool(re.search(r"^\s*\d+\s+\d+\s+image\b", raster, re.M))
-                    if has_images:
-                        warnings.append(
-                            "This page contains raster images as well as any extracted text; inspect with get_material_image for omitted content."
-                        )
-                if mode == "local_ocr" or (mode == "auto" and len(text.strip()) < 80):
+                needs_auto_ocr = mode == "auto" and (
+                    not text.strip()
+                    or (
+                        material["mime_type"] == "application/pdf"
+                        and len(text.strip()) < 80
+                        and has_images
+                    )
+                )
+                if mode == "local_ocr" or needs_auto_ocr:
                     image = self._render(material, page)
                     with tempfile.TemporaryDirectory(dir=self.root) as directory:
                         image_path = Path(directory) / "page.png"
@@ -433,8 +688,8 @@ class Attachments:
                             "No text recovered; call get_material_image and transcribe with a vision-enabled model."
                         ],
                     }
-                transcription = self.save_transcription(
-                    value, page, text, material["source_hash"], method=method, warnings=warnings
+                transcription = self._write_transcription(
+                    material, page, text, material["source_hash"], method=method, warnings=warnings
                 )
             finally:
                 self.worker.release()
@@ -457,9 +712,9 @@ class Attachments:
         }
 
     def search_transcriptions(self, query: str, scope: str) -> tuple[list[dict], int]:
-        from .service import folded
+        from .service import extract_snippet, folded, search_terms
 
-        terms = [folded(term.strip('"')) for term in query.split() if term.strip('"')]
+        terms = search_terms(query)
         results, indexed = [], set()
         files = list(self.transcripts.glob("*.json"))
         if len(files) > 5000:
@@ -467,6 +722,7 @@ class Attachments:
                 "INDEX_LIMIT",
                 "Local transcript index exceeds 5000 pages; a bounded database index is required.",
             )
+        profiles: dict[str, dict | None] = {}
         for path in files:
             record = self._load_transcription(path)
             if not record:
@@ -480,7 +736,10 @@ class Attachments:
                 or any(page == scope or page.startswith(scope + ":") for page in referring_pages)
             ):
                 continue
-            if record.get("profile") != self.engine_profile(record["method"]):
+            method = record["method"]
+            if method not in profiles:
+                profiles[method] = self.engine_profile(method)
+            if record.get("profile") != profiles[method]:
                 continue
             current = self.service.cache.get("attachment:" + ident)
             if not current or current["value"]["source_hash"] != record["source_hash"]:
@@ -488,17 +747,16 @@ class Attachments:
             indexed.add((ident, record["page"]))
             haystack = folded(record["text"])
             if terms and all(term in haystack for term in terms):
-                index = haystack.find(terms[0])
                 results.append(
                     {
                         "attachment_id": ident,
                         "source_url": record["source_url"],
                         "page": record["page"],
                         "source_hash": record["source_hash"],
-                        "snippet": record["text"][max(0, index - 80) : index + 400],
+                        "snippet": extract_snippet(record["text"], terms, before=80, after=400),
                         "origin": "local_transcription",
                         "source_pages": [page_url(p) for p in referring_pages],
-                        "method": record["method"],
+                        "method": method,
                         "verified": False,
                         "partial": record.get("partial", False),
                     }

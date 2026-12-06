@@ -33,6 +33,33 @@ def folded(text: str) -> str:
     )
 
 
+def search_terms(query: str) -> list[str]:
+    terms = []
+    for match in re.finditer(r'"([^"]+)"|(\S+)', query):
+        token = folded(match[1] if match[1] is not None else match[2])
+        if token:
+            terms.append(token)
+    return terms
+
+
+def extract_snippet(text: str, terms: list[str], *, before: int = 100, after: int = 400) -> str:
+    if not text or not terms:
+        return text[: before + after]
+    folded_parts: list[str] = []
+    char_map: list[int] = []
+    for orig_idx, ch in enumerate(text):
+        piece = folded(ch)
+        if piece:
+            folded_parts.append(piece)
+            char_map.extend([orig_idx] * len(piece))
+    haystack = "".join(folded_parts)
+    pos = haystack.find(terms[0])
+    if pos < 0:
+        return text[: before + after]
+    orig_pos = char_map[pos]
+    return text[max(0, orig_pos - before) : orig_pos + after]
+
+
 def fingerprint(value) -> str:
     return hashlib.sha256(
         json.dumps(value, ensure_ascii=False, sort_keys=True).encode()
@@ -426,21 +453,20 @@ class Service:
         if course:
             # DokuWiki namespace filters exclude the namespace's own root page.
             page, page_meta = self.full_page(course["course_id"], refresh)
-            terms = [folded(term.strip('"')) for term in query.split() if term.strip('"')]
+            terms = search_terms(query)
             haystack = folded(page["markdown"])
             if (
                 terms
                 and all(term in haystack for term in terms)
                 and not any(v["page_id"] == page["page_id"] for v in values)
             ):
-                index = haystack.find(terms[0])
                 values.insert(
                     0,
                     {
                         "page_id": page["page_id"],
                         "title": page["title"],
                         "source_url": page["source_url"],
-                        "snippet": page["markdown"][max(0, index - 100) : index + 400],
+                        "snippet": extract_snippet(page["markdown"], terms, before=100, after=400),
                         "origin": "course_index",
                     },
                 )

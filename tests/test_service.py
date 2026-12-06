@@ -88,3 +88,12 @@ def test_symlink_cache_entry_is_not_followed(service, tmp_path):
     with pytest.raises(WikiError, match="STORAGE_ERROR"):
         service.list_courses()
     assert target.read_text() == '{"sensitive":true}'
+
+
+def test_quoted_phrase_and_ligature_safe_snippet_extraction():
+    from fitwiki_mcp.service import extract_snippet, search_terms
+
+    assert search_terms('"síťová bezpečnost" TLS') == ["sitova bezpecnost", "tls"]
+    text = "ﬁ" * 150 + " klíčové slovo bezpečnost v kontextu"
+    snippet = extract_snippet(text, search_terms("bezpecnost"), before=14, after=30)
+    assert "bezpečnost" in snippet and snippet.startswith("klíčové slovo ")

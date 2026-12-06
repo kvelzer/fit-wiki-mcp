@@ -6,7 +6,7 @@ This project exposes the student-run `fit-wiki.cz` through a personal stdio MCP 
 
 Use FIT Wiki for historical tests, student solutions and community notes. Official requirements, grading and announcements belong to `courses.fit.cvut.cz` / the courses MCP. Do not present student content as an official requirement or infer that an archived test is the current test.
 
-Read `README.md` for supported workflows and `GLOSSARY.md` for domain vocabulary. Source code is authoritative for the implemented API. Keep research notes and validation records in the ignored local `docs/` directory. Do not copy the older fitwiki tool list from `../courses-mcp/AGENTS.md`.
+Read `README.md` for supported workflows. Source code is authoritative for the implemented API. Keep research notes, glossaries and validation records in local ignored files (`docs/`, `GLOSSARY.md`).
 
 ## Architecture
 

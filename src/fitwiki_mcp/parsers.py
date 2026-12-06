@@ -40,7 +40,7 @@ def content_root(html: str) -> tuple[BeautifulSoup, Tag]:
         # DokuWiki XHTML export uses body > div.dokuwiki; never silently parse arbitrary login body.
         raise WikiError("PARSE_ERROR", "Main DokuWiki content container was not found.")
     for element in root.select(
-        "script, style, form, .editbutton_section, .secedit, .dw__toc, .toc, .page-tools, .navbar"
+        "script, style, form, .editbutton_section, .secedit, .dw__toc, .toc, .page-tools, .dw-page-icons, .navbar"
     ):
         element.decompose()
     return soup, root
@@ -82,21 +82,39 @@ def parse_courses(html: str, base: str) -> list[dict]:
     return sorted(courses.values(), key=lambda c: (c["code"], c["course_id"]))
 
 
+def _heading_text(element: Tag) -> str:
+    text = element.get_text(" ", strip=True)
+    if text:
+        return text
+    return " ".join(
+        span.get("data-tex", "").strip() for span in element.select("[data-tex]")
+    ).strip()
+
+
 def parse_page(html: str, base: str, ident: str) -> dict:
     _, root = content_root(html)
-    heading = root.find(re.compile(r"^h[1-6]$"))
-    title = heading.get_text(" ", strip=True) if heading else ident.split(":")[-1]
+    title = next(
+        (
+            heading_text
+            for heading in root.find_all(re.compile(r"^h[1-6]$"))
+            if (heading_text := _heading_text(heading))
+        ),
+        ident.split(":")[-1],
+    )
     sections, links, stack, seen = [], [], [], set()
     for element in root.descendants:
         if not isinstance(element, Tag):
             continue
         if re.fullmatch(r"h[1-6]", element.name or ""):
+            heading_text = _heading_text(element)
+            if not heading_text:
+                continue
             level = int(element.name[1])
             anchor = element.get("id") or f"section-{len(sections) + 1}"
             # Heading IDs may live in an inner anchor in some templates.
             section = {
                 "section_id": anchor,
-                "title": element.get_text(" ", strip=True),
+                "title": heading_text,
                 "level": level,
                 "parent": None,
             }
@@ -168,7 +186,7 @@ def section_markdown(markdown: str, sections: list[dict], section_id: str) -> st
             elif fence == char:
                 fence = None
             continue
-        match = re.match(r"^(#{1,6})\s+", line) if fence is None else None
+        match = re.match(r"^(#{1,6})\s+\S", line) if fence is None else None
         if match:
             positions.append((index, len(match[1])))
     if ordinal >= len(positions):
@@ -201,7 +219,7 @@ def parse_search(html: str, base: str, scope: str) -> list[dict]:
         ident = identity(item["id"])
         if not (ident == scope or ident.startswith(scope + ":")) or ident in seen:
             continue
-        snippet = element.select_one(".search_snippet")
+        snippet = element.select_one(".snippet, .search_snippet")
         results.append(
             {
                 "page_id": ident,

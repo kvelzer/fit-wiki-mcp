@@ -14,15 +14,24 @@ from fitwiki_mcp.errors import WikiError
 from fitwiki_mcp.server import create_server
 
 
-def pdf_bytes(text="Synthetic SQL algebra 123"):
-    stream = f"BT /F1 20 Tf 50 740 Td ({text}) Tj ET".encode()
+def pdf_bytes(text="Synthetic SQL algebra 123", extra_pages: list[str] | None = None):
+    pages_text = [text, *(extra_pages or [])]
+    # Object 1: Catalog, Object 2: Pages, Object 3: Font, then per page: Page + Contents
+    font_obj_id = 3
+    page_ids = [4 + 2 * i for i in range(len(pages_text))]
+    kids = " ".join(f"{pid} 0 R" for pid in page_ids).encode()
     objects = [
         b"<< /Type /Catalog /Pages 2 0 R >>",
-        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
-        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>",
+        b"<< /Type /Pages /Kids [" + kids + b"] /Count " + str(len(pages_text)).encode() + b" >>",
         b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
-        f"<< /Length {len(stream)} >>\nstream\n".encode() + stream + b"\nendstream",
     ]
+    for idx, page_text in enumerate(pages_text):
+        content_obj_id = 5 + 2 * idx
+        stream = f"BT /F1 20 Tf 50 740 Td ({page_text}) Tj ET".encode()
+        objects.append(
+            f"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 {font_obj_id} 0 R >> >> /Contents {content_obj_id} 0 R >>".encode()
+        )
+        objects.append(f"<< /Length {len(stream)} >>\nstream\n".encode() + stream + b"\nendstream")
     output = bytearray(b"%PDF-1.4\n")
     offsets = [0]
     for i, obj in enumerate(objects, 1):
@@ -105,6 +114,8 @@ def test_mcp_tools_schema_errors_resources_and_real_image_blocks(service):
             tools = (await client.list_tools()).tools
             assert len(tools) == 11
             assert all(t.output_schema for t in tools)
+            list_tool = next(t for t in tools if t.name == "list_courses")
+            assert list_tool.annotations.read_only_hint and list_tool.annotations.idempotent_hint
             result = await client.call_tool("list_courses", {"limit": 1})
             assert not result.is_error and result.structured_content["total"] == 3
             assert result.structured_content["next_cursor"]
@@ -206,3 +217,58 @@ def test_explicit_native_read_does_not_masquerade_as_vision_cache(service):
     native = service.attachments.read(aid, mode="native")
     assert native["method"] == "native_text" and "Synthetic SQL" in native["text"]
     assert service.attachments.read(aid)["text"] == "Existing vision text"
+
+
+@pytest.mark.skipif(not shutil.which("pdftotext"), reason="Poppler required")
+def test_auto_mode_keeps_short_image_free_pdf_native_without_ocr(service, monkeypatch):
+    service.client.media = pdf_bytes("BI-ZSB Title Slide")
+    aid = "škola:předměty:bi-test:title.pdf"
+    monkeypatch.setattr(
+        service.attachments,
+        "_render",
+        lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("OCR render should not run")),
+    )
+    result = service.attachments.read(aid, mode="auto")
+    assert result["method"] == "native_text"
+    assert "BI-ZSB Title Slide" in result["text"]
+    assert not result["needs_vision"]
+
+
+@pytest.mark.skipif(not shutil.which("pdftotext"), reason="Poppler required")
+def test_pdf_page_range_reads_multiple_pages_in_one_call(service):
+    service.client.media = pdf_bytes("First slide", ["Second slide", "Third slide"])
+    aid = "škola:předměty:bi-test:slides.pdf"
+    result = service.attachments.read(aid, page=1, end_page=2)
+    assert result["page"] == 1 and result["end_page"] == 2 and result["page_count"] == 3
+    assert result["next_page"] == 3
+    assert "--- Page 1 ---" in result["text"] and "First slide" in result["text"]
+    assert "--- Page 2 ---" in result["text"] and "Second slide" in result["text"]
+    assert "Third slide" not in result["text"]
+    with pytest.raises(WikiError, match="INVALID_ARGUMENT"):
+        service.attachments.read(aid, page=2, end_page=1)
+    with pytest.raises(WikiError, match="INVALID_ARGUMENT"):
+        service.attachments.read(aid, page=1, end_page=2, mode="local_ocr")
+
+
+def test_plain_text_attachment_can_be_read_and_searched(service):
+    service.client.media = b"-- SQL query\nSELECT * FROM exams;\n"
+    aid = "škola:předměty:bi-test:query.sql"
+    result = service.attachments.read(aid)
+    assert result["method"] == "plain_text"
+    assert result["page_count"] == 1 and not result["needs_vision"]
+    assert "SELECT * FROM exams;" in result["text"]
+    matches, indexed = service.attachments.search_transcriptions(
+        '"SELECT *"', "škola:předměty:bi-test"
+    )
+    assert indexed == 1 and len(matches) == 1
+    with pytest.raises(WikiError, match="UNSUPPORTED_MEDIA"):
+        service.attachments.material_image(aid)
+
+
+def test_subprocess_env_strips_credentials(service, monkeypatch):
+    monkeypatch.setenv("FITWIKI_PASSWORD", "do-not-leak")
+    monkeypatch.setenv("COURSES_PASSWORD", "do-not-leak-either")
+    output = service.attachments._run(["env"]).decode("utf-8", errors="replace")
+    assert "FITWIKI_PASSWORD" not in output
+    assert "COURSES_PASSWORD" not in output
+    assert "OMP_THREAD_LIMIT=1" in output
