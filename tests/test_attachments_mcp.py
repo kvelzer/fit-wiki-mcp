@@ -112,7 +112,7 @@ def test_mcp_tools_schema_errors_resources_and_real_image_blocks(service):
     async def scenario():
         async with Client(create_server(service=service)) as client:
             tools = (await client.list_tools()).tools
-            assert len(tools) == 11
+            assert len(tools) == 12
             assert all(t.output_schema for t in tools)
             list_tool = next(t for t in tools if t.name == "list_courses")
             assert list_tool.annotations.read_only_hint and list_tool.annotations.idempotent_hint
@@ -170,7 +170,10 @@ def test_real_stdio_discovery_and_secret_free_auth_error(tmp_path, mode):
         )
         async with Client(params, mode=mode, read_timeout_seconds=15) as client:
             tools = (await client.list_tools()).tools
-            assert len(tools) == 11
+            assert len(tools) == 12
+            status = await client.call_tool("auth_status")
+            assert status.structured_content["configured_source"] == "disabled"
+            assert status.structured_content["last_outcome"] == "required"
             result = await client.call_tool("list_courses")
             assert result.is_error
             assert json.loads(result.content[0].text)["error"]["code"] == "AUTH_REQUIRED"
@@ -272,3 +275,32 @@ def test_subprocess_env_strips_credentials(service, monkeypatch):
     assert "FITWIKI_PASSWORD" not in output
     assert "COURSES_PASSWORD" not in output
     assert "OMP_THREAD_LIMIT=1" in output
+
+
+def test_version_probe_also_strips_secrets(service, monkeypatch):
+    from subprocess import CompletedProcess
+
+    def probe(args, **kwargs):
+        assert not any(key.startswith(("FITWIKI_", "COURSES_")) for key in kwargs["env"])
+        return CompletedProcess(args, 0, stdout=b"version-test")
+
+    monkeypatch.setenv("FITWIKI_PASSWORD", "synthetic")
+    monkeypatch.setenv("COURSES_PASSWORD", "synthetic")
+    monkeypatch.setattr("fitwiki_mcp.attachments.subprocess.run", probe)
+    monkeypatch.setattr("fitwiki_mcp.attachments.shutil.which", lambda _: sys.executable)
+    assert service.attachments.engine_profile("local_ocr")["version"] == "version-test"
+
+
+def test_denied_attachment_disappears_from_read_and_transcription_search(service):
+    aid = "škola:předměty:bi-test:test.txt"
+    service.client.media = b"synthetic sql text"
+    material = service.attachments.download(aid)
+    service.attachments.save_transcription(aid, 1, "synthetic sql", material["source_hash"])
+    assert service.attachments.search_transcriptions("sql", "škola")[0]
+    service.client.error = WikiError("ACCESS_DENIED", "denied")
+    with pytest.raises(WikiError, match="ACCESS_DENIED"):
+        service.attachments.download(aid, refresh=True)
+    assert not service.attachments.search_transcriptions("sql", "škola")[0]
+    with pytest.raises(WikiError, match="ACCESS_DENIED"):
+        service.attachments.read(aid)
+    assert Path(material["local_path"]).is_file()

@@ -1,11 +1,8 @@
 """stdio MCP surface. All wiki behavior lives in Service, not in protocol handlers."""
 
-import argparse
 import base64
 import json
 import logging
-import shutil
-import threading
 from contextlib import asynccontextmanager
 from typing import Annotated, Literal
 from urllib.parse import unquote
@@ -17,10 +14,14 @@ from pydantic import Field
 
 from . import __version__, models
 from .config import Config
+from .credentials import CredentialStore
 from .errors import WikiError
+from .runtime import Runtime
 from .service import Service
 
 INSTRUCTIONS = """FIT Wiki is the student-run, unofficial study wiki, not the authoritative course portal.
+For access problems call auth_status. Recommend fitwiki-mcp login in a local terminal for keyring
+users. Never request credentials in chat or MCP. After IDENTITY_CHANGED restart without cursors.
 Discover course IDs with list_courses; preserve language/historical variants. Use get_course_index and
 list_pages for heading-based navigation; get_namespace_index browses direct child namespaces/pages
 (including state-exam materials outside the course catalog) without recursive crawling. Use get_page for Markdown and search for study-wide or course fulltext.
@@ -46,23 +47,20 @@ Cursor = Annotated[str | None, Field(max_length=2000)]
 MaxChars = Annotated[int, Field(ge=100, le=30000)]
 
 
-def create_server(config: Config | None = None, service: Service | None = None) -> MCPServer:
-    state = {"service": service}
-    lock = threading.Lock()
-
-    def get_service() -> Service:
-        with lock:
-            if state["service"] is None:
-                state["service"] = Service(config or Config.from_env())
-            return state["service"]
+def create_server(
+    config: Config | None = None,
+    service: Service | None = None,
+    *,
+    store: CredentialStore | None = None,
+) -> MCPServer:
+    runtime = Runtime(config, service, store)
 
     @asynccontextmanager
     async def lifespan(server):
         try:
             yield {}
         finally:
-            if state["service"] is not None:
-                state["service"].close()
+            runtime.close()
 
     server = MCPServer(
         "fitwiki",
@@ -76,7 +74,7 @@ def create_server(config: Config | None = None, service: Service | None = None) 
 
     def result(callback, model, image: bool = False) -> CallToolResult:
         try:
-            value = callback()
+            value = runtime.status() if callback is None else runtime.call(callback)
             if image:
                 payload, data, mime = value
             else:
@@ -114,6 +112,15 @@ def create_server(config: Config | None = None, service: Service | None = None) 
     )
     saving = ToolAnnotations(read_only_hint=False, destructive_hint=False, open_world_hint=True)
 
+    @server.tool(
+        annotations=ToolAnnotations(
+            read_only_hint=True, destructive_hint=False, idempotent_hint=True, open_world_hint=False
+        )
+    )
+    def auth_status() -> Annotated[CallToolResult, models.AuthStatus]:
+        """Report credential source and last sign-in outcome in this process without contacting the wiki."""
+        return result(None, models.AuthStatus)
+
     @server.tool(annotations=reading)
     def list_courses(
         query: Annotated[str, Field(max_length=200)] = "",
@@ -122,9 +129,7 @@ def create_server(config: Config | None = None, service: Service | None = None) 
         refresh: bool = False,
     ) -> Annotated[CallToolResult, models.Courses]:
         """Find subjects by code/title; paginate the complete wiki catalog. IDs preserve variants."""
-        return result(
-            lambda: get_service().list_courses(query, cursor, limit, refresh), models.Courses
-        )
+        return result(lambda svc: svc.list_courses(query, cursor, limit, refresh), models.Courses)
 
     @server.tool(annotations=reading)
     def get_course_index(
@@ -132,7 +137,7 @@ def create_server(config: Config | None = None, service: Service | None = None) 
     ) -> Annotated[CallToolResult, models.Listing]:
         """Read heading-based course sections and a paginated navigation list, including attachments."""
         return result(
-            lambda: get_service().get_course_index(course_id, cursor, limit, refresh),
+            lambda svc: svc.get_course_index(course_id, cursor, limit, refresh),
             models.Listing,
         )
 
@@ -146,7 +151,7 @@ def create_server(config: Config | None = None, service: Service | None = None) 
     ) -> Annotated[CallToolResult, models.Listing]:
         """List links in a course or heading section, including its nested subsections."""
         return result(
-            lambda: get_service().list_pages(course_id, section_id, cursor, limit, refresh),
+            lambda svc: svc.list_pages(course_id, section_id, cursor, limit, refresh),
             models.Listing,
         )
 
@@ -160,7 +165,7 @@ def create_server(config: Config | None = None, service: Service | None = None) 
     ) -> Annotated[CallToolResult, models.Page]:
         """Read a discovered study page as Markdown with source, section structure and continuation."""
         return result(
-            lambda: get_service().get_page(page_id, section, cursor, max_chars, refresh),
+            lambda svc: svc.get_page(page_id, section, cursor, max_chars, refresh),
             models.Page,
         )
 
@@ -178,7 +183,7 @@ def create_server(config: Config | None = None, service: Service | None = None) 
         Empty results do not prove that a namespace exists or that hidden pages are absent.
         """
         return result(
-            lambda: get_service().get_namespace_index(namespace, cursor, limit, refresh),
+            lambda svc: svc.get_namespace_index(namespace, cursor, limit, refresh),
             models.NamespaceListing,
         )
 
@@ -199,7 +204,7 @@ def create_server(config: Config | None = None, service: Service | None = None) 
         Attachment IDs work directly with read_attachment/get_material_image. This never posts comments.
         """
         return result(
-            lambda: get_service().get_comments(
+            lambda svc: svc.get_comments(
                 page_id, author, comment_id, cursor, limit, max_chars, refresh
             ),
             models.Comments,
@@ -219,7 +224,7 @@ def create_server(config: Config | None = None, service: Service | None = None) 
         checks its own index. Results declare partial OCR coverage; unopened scans are not indexed.
         """
         return result(
-            lambda: get_service().search(query, course_id, cursor, limit, refresh), models.Search
+            lambda svc: svc.search(query, course_id, cursor, limit, refresh), models.Search
         )
 
     @server.tool(annotations=saving)
@@ -228,7 +233,7 @@ def create_server(config: Config | None = None, service: Service | None = None) 
     ) -> Annotated[CallToolResult, models.Attachment]:
         """Save an internal wiki attachment into bounded private local storage; never execute it."""
         return result(
-            lambda: get_service().attachments.download(attachment_id, refresh), models.Attachment
+            lambda svc: svc.attachments.download(attachment_id, refresh), models.Attachment
         )
 
     @server.tool(annotations=saving)
@@ -247,7 +252,7 @@ def create_server(config: Config | None = None, service: Service | None = None) 
         Output records provenance and the next page; OCR/transcriptions are unverified.
         """
         return result(
-            lambda: get_service().attachments.read(
+            lambda svc: svc.attachments.read(
                 attachment_id, page, mode, max_chars, cursor, end_page
             ),
             models.AttachmentText,
@@ -265,7 +270,7 @@ def create_server(config: Config | None = None, service: Service | None = None) 
         uncertainties, then save_transcription. A crop must be marked partial when saved.
         """
         return result(
-            lambda: get_service().attachments.material_image(attachment_id, page, region),
+            lambda svc: svc.attachments.material_image(attachment_id, page, region),
             models.MaterialImage,
             True,
         )
@@ -289,7 +294,7 @@ def create_server(config: Config | None = None, service: Service | None = None) 
         partial local OCR index. Set partial=true for crops/incomplete pages; do not invent model labels.
         """
         return result(
-            lambda: get_service().attachments.save_transcription(
+            lambda svc: svc.attachments.save_transcription(
                 attachment_id, page, text, source_hash, model=model, partial=partial
             ),
             models.Transcription,
@@ -297,64 +302,54 @@ def create_server(config: Config | None = None, service: Service | None = None) 
 
     def resource(callback) -> str:
         try:
-            return json.dumps(callback(), ensure_ascii=False)
+            return json.dumps(runtime.call(callback), ensure_ascii=False)
         except WikiError as exc:
             raise ResourceError(str(exc)) from None
+        except OSError:
+            raise ResourceError("STORAGE_ERROR: Cannot access private local storage.") from None
+
+    @server.resource("fitwiki://auth/status", mime_type="application/json")
+    def auth_resource() -> str:
+        """Local authentication status. Does not verify access over the network."""
+        try:
+            return models.AuthStatus.model_validate(runtime.status()).model_dump_json()
+        except WikiError as exc:
+            raise ResourceError(str(exc)) from None
+        except OSError:
+            raise ResourceError("STORAGE_ERROR: Cannot access private local storage.") from None
 
     @server.resource("fitwiki://courses", mime_type="application/json")
     def courses_resource() -> str:
         """Course catalog first page; use list_courses to follow next_cursor."""
-        return resource(lambda: get_service().list_courses())
+        return resource(lambda svc: svc.list_courses())
 
     @server.resource("fitwiki://courses/{course_id}/index", mime_type="application/json")
     def index_resource(course_id: str) -> str:
         """Course sections and initial navigation page."""
-        return resource(lambda: get_service().get_course_index(unquote(course_id)))
+        return resource(lambda svc: svc.get_course_index(unquote(course_id)))
 
     @server.resource("fitwiki://pages/{page_id}", mime_type="application/json")
     def page_resource(page_id: str) -> str:
         """Study page Markdown and provenance; namespace colons may be percent-encoded."""
-        return resource(lambda: get_service().get_page(unquote(page_id)))
+        return resource(lambda svc: svc.get_page(unquote(page_id)))
 
     @server.resource("fitwiki://pages/{page_id}/comments", mime_type="application/json")
     def comments_resource(page_id: str) -> str:
         """First page of discussion comments; use get_comments for filters and continuation."""
-        return resource(lambda: get_service().get_comments(unquote(page_id)))
+        return resource(lambda svc: svc.get_comments(unquote(page_id)))
 
     @server.resource("fitwiki://namespaces/{namespace_id}", mime_type="application/json")
     def namespace_resource(namespace_id: str) -> str:
         """Direct study namespace children; use get_namespace_index for continuation."""
-        return resource(lambda: get_service().get_namespace_index(unquote(namespace_id)))
+        return resource(lambda svc: svc.get_namespace_index(unquote(namespace_id)))
 
     return server
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="FIT Wiki MCP server (stdio)")
-    parser.add_argument(
-        "--doctor",
-        action="store_true",
-        help="Report local dependencies/configuration without secrets",
-    )
-    args = parser.parse_args()
-    if args.doctor:
-        config = Config.from_env()
-        print(
-            json.dumps(
-                {
-                    "version": __version__,
-                    "credentials_configured": bool(config.username and config.password),
-                    "data_dir": str(config.data_dir),
-                    "tools": {
-                        name: shutil.which(name)
-                        for name in ("pdfinfo", "pdftotext", "pdfimages", "pdftoppm", "tesseract")
-                    },
-                },
-                indent=2,
-            )
-        )
-        return
-    create_server().run(transport="stdio")
+    from .cli import run
+
+    raise SystemExit(run())
 
 
 if __name__ == "__main__":

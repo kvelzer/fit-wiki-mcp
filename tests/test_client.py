@@ -244,3 +244,40 @@ def test_ajax_get_cannot_write_or_silently_return_the_wrong_namespace(call):
             "GET", "https://fit-wiki.cz/lib/exe/ajax.php", params={"call": call, "idx": "škola"}
         )
     assert not s.calls
+
+
+def test_rejected_password_does_not_retry_across_calls():
+    c, s = client([Response(LOGIN), Response(LOGIN)])
+    for _ in range(2):
+        with pytest.raises(WikiError, match="AUTH_FAILED"):
+            c.get("https://fit-wiki.cz/škola/test")
+    assert len(s.calls) == 2 and not c.authenticated and c.outcome == "failed"
+
+
+def test_repeated_http_401_resets_authentication():
+    c, s = client(
+        [Response(status=401), Response(LOGIN), Response(LOGGED_IN), Response(status=401)]
+    )
+    c.authenticated = True
+    with pytest.raises(WikiError, match="AUTH_REQUIRED"):
+        c.get("https://fit-wiki.cz/škola/test")
+    assert not c.authenticated and c.outcome == "required"
+    assert len(s.calls) == 4
+
+
+def test_unrecognized_form_or_logout_text_cannot_prove_login():
+    c, s = client([Response(LOGIN.replace('name="sectok"', 'name="other"'))])
+    with pytest.raises(WikiError, match="PARSE_ERROR"):
+        c.login()
+    assert len(s.calls) == 1
+    c, s = client([Response(LOGIN), Response("<p>do=logout</p>")])
+    with pytest.raises(WikiError, match="PARSE_ERROR"):
+        c.login()
+    assert not c.authenticated
+
+
+def test_reject_unexpected_login_fields_before_credentials_leave():
+    c, s = client([Response(LOGIN.replace("</form>", '<input type="hidden" name="extra"></form>'))])
+    with pytest.raises(WikiError, match="INVALID_URL"):
+        c.login()
+    assert len(s.calls) == 1

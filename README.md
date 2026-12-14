@@ -22,21 +22,42 @@ Navigace, stránky a hledání fungují i bez systémových OCR nástrojů. Chyb
 
 ## Přihlášení a spuštění
 
-Do soukromého `.env` vlož údaje účtu **FIT Wiki**:
+Použij samostatný účet **FIT Wiki**. Wiki má vlastní přihlašovací formulář. Univerzitní heslo k portálu Courses do něj nezadávej. Heslo ani cookies neposílej do chatu.
+
+### Systémová klíčenka
+
+V terminálu spusť postupně následující příkazy.
+
+```bash
+.venv/bin/fitwiki-mcp login
+.venv/bin/fitwiki-mcp status
+.venv/bin/fitwiki-mcp --doctor
+```
+
+`login` požádá o jméno a skryté heslo. Po úspěšném přihlášení a přečtení chráněného katalogu uloží **skutečné jméno a heslo k wiki** do systémové klíčenky pod službou `fitwiki-mcp`. Každý proces si při prvním čtení vytvoří vlastní relaci. Cookies a CSRF token zůstanou v paměti. Při vypršení relace server provede nejvýše jednu obnovu a jedno opakování čtení.
+
+Na Linuxu je potřeba dostupná služba Secret Service, například GNOME Keyring, ve stejné uživatelské relaci D-Bus pro terminál i MCP klienta. Pro macOS je připravený backend Keychain, který zatím nebyl otestován na zařízení. Přístup dalších procesů téhož uživatele záleží na [nastavení systémové klíčenky](https://keyring.readthedocs.io/en/latest/#security-considerations). Při nedostupné klíčence server heslo automaticky neuloží do souboru.
+
+`status` ukazuje zdroj údajů a existenci záznamu o přihlášení. `--doctor` navíc zkontroluje dostupnost backendu a místních nástrojů. Tyto příkazy neověřují heslo na wiki. Pro stav běžícího procesu použij nástroj `auth_status`. Hodnota `untested` je po startu očekávaná.
+
+Pro lokální odhlášení spusť `.venv/bin/fitwiki-mcp logout`. Příkaz odstraní z klíčenky uloženou dvojici. Stažené materiály i přepisy zůstanou na disku. V případě chyby při mazání odemkni klíčenku a zopakuj `logout`.
+
+Pro koordinaci klientů slouží zámek a náhodná revize v `~/.config/fitwiki-mcp/` nebo `$XDG_CONFIG_HOME/fitwiki-mcp/`. Soubory neobsahují uživatelské jméno, heslo ani cookies. Používej stejný adresář ve všech klientech. Při přihlášení jiného účtu nebo odhlášení přes CLI se změna projeví při dalším volání. Začni znovu bez předchozích kurzorů.
+
+### Prostředí a kompatibilita
+
+Na stroji bez klíčenky můžeš předat dvojici procesu prostřednictvím správce hesel nebo použít soukromý soubor `.env` s oprávněním 0600. Soubor obsahuje heslo v čitelné podobě.
 
 ```dotenv
 FITWIKI_USERNAME=tvuj_wiki_ucet
 FITWIKI_PASSWORD=tvuj_wiki_password
 ```
 
-Podporované jsou i existující aliasy `COURSES_USERNAME` a `COURSES_PASSWORD`. Jde o formulářový login na wiki, nikoliv o OAuth portálu courses. Explicitní proměnné procesu mají přednost před `.env`; v rámci stejného zdroje mají názvy `FITWIKI_*` přednost před aliasy. Cookies zůstávají pouze v paměti.
+Přednost má prostředí procesu, potom `.env` a nakonec klíčenka. V jednom zdroji mají přednost názvy `FITWIKI_*` před staršími aliasy `COURSES_USERNAME` a `COURSES_PASSWORD`. Zkontroluj, že klient nedědí údaje jiného portálu. Jméno a heslo musí být ze stejného zdroje a mít stejnou předponu. Neúplná dvojice je chyba. Prázdná dvojice v prostředí procesu vypne i klíčenku. Hodnoty ze souboru se načítají doslova bez expanze `${...}`.
 
-```bash
-.venv/bin/python mcp_server.py --doctor
-.venv/bin/python mcp_server.py
-```
+**Přechod z dřívější verze** funguje bez zásahu, pokud máš kompletní dvojici v prostředí nebo v projektovém `.env`. Pro přechod na klíčenku po úspěšném `login` odstraň přihlašovací proměnné ze staré konfigurace a restartuj příslušné klienty. `logout` nemění prostředí ani `.env`, takže explicitní údaje zůstanou aktivní.
 
-Druhý příkaz spustí stdio server a čeká na MCP zprávy. Logy chodí na stderr. Launcher najde `.env` podle umístění projektu i při jiném pracovním adresáři. U instalovaného `fitwiki-mcp` nastav `FITWIKI_ENV_FILE` na absolutní cestu, pokud není `.env` v pracovním adresáři.
+Spusť `.venv/bin/python mcp_server.py` nebo `.venv/bin/fitwiki-mcp` bez argumentů. Server čeká na zprávy přes stdio a diagnostiku posílá na stderr. Launcher i editovatelná instalace najdou projektový `.env` i z jiného pracovního adresáře. Pro instalaci z balíčku nastav `FITWIKI_ENV_FILE` na absolutní cestu. Verze 0.3 už nehledá cizí `.env` v aktuálním pracovním adresáři.
 
 ## Klienti
 
@@ -56,6 +77,7 @@ Generátor jen vypíše konfiguraci; fragment sluč se stávající konfigurací
 
 | Nástroj | Použití |
 |---|---|
+| `auth_status()` | Zdroj údajů, poslední výsledek přihlášení v tomto procesu a další krok bez síťového dotazu |
 | `list_courses(query?, cursor?, limit?, refresh?)` | Úplný stránkovaný katalog; vyhledání kódu/názvu, zachování `.21` a jazykových variant |
 | `get_namespace_index(namespace?, cursor?, limit?, refresh?)` | Přímé podstránky a podnamespaces ve studijním stromu; výchozí `škola` |
 | `get_course_index(course_id, cursor?, limit?, refresh?)` | Hierarchie sekcí a seznam odkazů předmětu |
@@ -115,13 +137,15 @@ Server nevolá samostatné OCR API. Model klienta však může běžet u vzdále
 
 Výchozí úložiště je `~/.cache/fitwiki-mcp/<account-hash>/`, mimo repozitář. Adresáře mají oprávnění 0700, soubory 0600; zvolené existující úložiště musí být soukromé. Účet, reprezentace, původní obsah a verze parseru/OCR konfigurace oddělují záznamy. Vazba na přečtené stránky umožňuje předmětové hledání i v přílohách uložených ve společném namespace. Server odmítá cizí URL, jiné wiki akce, nebezpečné lokální cesty a symlinky. Externí odkazy vrací jako odkazy.
 
-Výchozí TTL: katalog/index 24 h, stránky a originály příloh 1 h, hledání 5 min. `refresh=true` vynutí obnovu tam, kde jej nástroj nabízí. Při síťovém výpadku může vrátit označenou starší kopii; při zamítnutí přístupu či selhání přihlášení se na cache neodvolává jako na úspěšné online čtení. Čerstvá cache se v rámci TTL nemusí znovu dotazovat na změny oprávnění.
+Výchozí TTL: katalog/index 24 h, stránky a originály příloh 1 h, hledání 5 min. `refresh=true` vynutí obnovu tam, kde jej nástroj nabízí. První čtení po spuštění nebo změně účtu vyžaduje síť a úspěšné přihlášení i při naplněné cache. Při výpadku sítě v ověřené relaci může server vrátit označenou starší kopii. Zamítnutí přístupu zneplatní záznam o daném materiálu v cache. Čerstvá cache se v rámci TTL nemusí znovu dotazovat na změny oprávnění.
 
 Limity: 1 HTTP požadavek/s, HTML 5 MiB, příloha 50 MiB, seznam do 50 položek, textový blok do 30 000 znaků. Široké hledání wiki může stáhnout mnoho výsledků najednou; MCP stránkuje získaný seznam lokálně. Místní OCR index má limit 5000 záznamů a pokrývá pouze získané texty.
 
 Volby prostředí a aliasy jsou v [.env.example](.env.example). `FITWIKI_DATA_DIR` nastaví soukromý datový adresář; `FITWIKI_REQUEST_INTERVAL`, `FITWIKI_PAGE_TTL`, `FITWIKI_INDEX_TTL`, `FITWIKI_SEARCH_TTL` a `FITWIKI_OCR_LANGUAGES` upraví chování. Server cookies neukládá a `.env` nepřepisuje.
 
 ## Resources
+
+`fitwiki://auth/status` poskytuje stejnou místní diagnostiku jako `auth_status()`.
 
 `fitwiki://courses`, `fitwiki://courses/{course_id}/index`, `fitwiki://pages/{page_id}`, `fitwiki://pages/{page_id}/comments` a `fitwiki://namespaces/{namespace_id}` vracejí JSON ze stejné služby jako nástroje. Dvojtečky v identifikátoru lze zakódovat jako `%3A`. Pro stránkování použij nástroje; základní workflow nezávisí na podpoře resources klientem.
 
@@ -134,7 +158,9 @@ Volby prostředí a aliasy jsou v [.env.example](.env.example). `FITWIKI_DATA_DI
 .venv/bin/python scripts/live_smoke.py --live --mode legacy
 ```
 
-Běžné testy jsou offline a používají syntetické fixtures. Live test je explicitní a využije `.env`; vypisuje jen technická metadata.
+Běžné testy jsou offline a používají syntetické fixtures. Live test využije aktivní zdroj údajů a vypisuje jen technická metadata.
+
+Při `KEYRING_ERROR` zkontroluj dostupnost a odemčení klíčenky. Po `IDENTITY_CHANGED` opakuj požadavek bez kurzoru. Po odmítnutí hesla se server s toutéž konfigurací nepřihlašuje opakovaně. Zopakuj `login` nebo oprav explicitní údaje a restartuj klienta.
 
 Chyby nástroje mají `isError=true` a JSON s `error.code`, `message` a `retryable`. `AUTH_REQUIRED` znamená chybějící údaje/session, `AUTH_FAILED` neúspěšný login, `ACCESS_DENIED` zamítnutý přístup, `NOT_FOUND` chybějící materiál. `INVALID_CURSOR` vyřeš novým požadavkem bez kurzoru; `TOO_LARGE` užším rozsahem; `BUSY` opakováním po skončení jiného renderu. `PROCESS_TIMEOUT` nebo nečitelný lokální OCR řeš menším rozsahem či vision cestou. Stav HTTP 200 server nepovažuje automaticky za úspěšné čtení.
 

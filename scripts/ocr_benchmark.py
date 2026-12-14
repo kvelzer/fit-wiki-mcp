@@ -33,6 +33,11 @@ def main():
     image.save(out, "PNG")
 
     class SyntheticClient:
+        authenticated = True
+
+        def ensure_authenticated(self):
+            pass
+
         def get(self, url, **kwargs):
             return Response(out.getvalue(), "image/png", url)
 

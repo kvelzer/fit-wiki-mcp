@@ -83,10 +83,27 @@ class Service:
     def close(self) -> None:
         self.client.close()
 
+    def _forget_denied(self, key: str) -> None:
+        # Page export and discussion are separate representations of the same protected page.
+        keys = {key}
+        if key == "courses" or key.startswith(("page:", "comments:v1:")):
+            ident = (
+                "škola:předměty"
+                if key == "courses"
+                else key.removeprefix("comments:v1:").removeprefix("page:")
+            )
+            keys.update({"page:" + ident, "comments:v1:" + ident})
+            if ident == "škola:předměty":
+                keys.add("courses")
+        for entry in keys:
+            self.cache.discard(entry)
+
     def cached(
         self, key: str, ttl: int, loader: Callable[[], dict], refresh: bool = False
     ) -> tuple[dict, dict]:
         with self.lock:
+            # A username-derived cache directory is not proof of identity.
+            self.client.ensure_authenticated()
             old = self.cache.get(key)
             hit = old and not refresh and time.time() - old["stored_at"] < ttl
             stale, warning = False, []
@@ -97,7 +114,13 @@ class Service:
                     entry = self.cache.put(key, loader())
                     status = "refreshed" if old else "miss"
                 except WikiError as exc:
-                    if not old or exc.code not in {"UPSTREAM_UNAVAILABLE", "RATE_LIMITED"}:
+                    if exc.code == "ACCESS_DENIED":
+                        self._forget_denied(key)
+                    if (
+                        not old
+                        or exc.code not in {"UPSTREAM_UNAVAILABLE", "RATE_LIMITED"}
+                        or not self.client.authenticated
+                    ):
                         raise
                     entry, status, stale = old, "stale", True
                     warning = [

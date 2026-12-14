@@ -11,7 +11,14 @@ def test_environment_precedence_and_checkout_independence(monkeypatch, tmp_path)
     env.write_text("FITWIKI_USERNAME=file\nFITWIKI_PASSWORD=private-file-value\n")
     monkeypatch.setenv("COURSES_USERNAME", "process")
     monkeypatch.delenv("FITWIKI_USERNAME", raising=False)
+    monkeypatch.delenv("COURSES_PASSWORD", raising=False)
+    monkeypatch.delenv("FITWIKI_PASSWORD", raising=False)
+    with pytest.raises(WikiError, match="CONFIG_ERROR"):
+        Config.from_env(env)
+    monkeypatch.setenv("COURSES_PASSWORD", "private-process-value")
     config = Config.from_env(env)
+    assert config.password == "private-process-value"
+    assert "private-process-value" not in repr(config)
     assert config.username == "process"
     assert "private-file-value" not in repr(config)
 
@@ -97,3 +104,53 @@ def test_quoted_phrase_and_ligature_safe_snippet_extraction():
     text = "ﬁ" * 150 + " klíčové slovo bezpečnost v kontextu"
     snippet = extract_snippet(text, search_terms("bezpecnost"), before=14, after=30)
     assert "bezpečnost" in snippet and snippet.startswith("klíčové slovo ")
+
+
+def test_missing_or_invalid_password_cannot_read_warm_cache(service):
+    from dataclasses import replace
+
+    from test_client import LOGIN, Response, Session
+
+    from fitwiki_mcp.client import WikiClient
+    from fitwiki_mcp.service import Service
+
+    service.list_courses()
+    config = service.config
+    with pytest.raises(WikiError, match="AUTH_REQUIRED"):
+        Service(config).list_courses()
+    config = replace(config, password="synthetic-wrong")
+    client = WikiClient(config, Session([Response(LOGIN), Response(LOGIN)]))
+    denied = Service(config, client)
+    with pytest.raises(WikiError, match="AUTH_FAILED"):
+        denied.list_courses()
+
+
+def test_denial_invalidates_all_representations_and_warm_reads(service):
+    page = "škola:předměty:bi-test"
+    service.get_page(page)
+    service.cache.put("comments:v1:" + page, {"items": []})
+    service.client.error = WikiError("ACCESS_DENIED", "denied")
+    with pytest.raises(WikiError, match="ACCESS_DENIED"):
+        service.get_comments(page, refresh=True)
+    assert service.cache.get("comments:v1:" + page) is None
+    with pytest.raises(WikiError, match="ACCESS_DENIED"):
+        service.get_page(page)
+    service.client.error = None
+    service.list_courses()
+    service.client.error = WikiError("ACCESS_DENIED", "denied")
+    with pytest.raises(WikiError, match="ACCESS_DENIED"):
+        service.list_courses(refresh=True)
+    service.client.error = WikiError("UPSTREAM_UNAVAILABLE", "offline")
+    with pytest.raises(WikiError, match="UPSTREAM_UNAVAILABLE"):
+        service.list_courses()
+
+
+def test_expiry_during_network_failure_does_not_use_stale_cache(service):
+    service.list_courses()
+
+    def expire():
+        service.client.authenticated = False
+        raise WikiError("UPSTREAM_UNAVAILABLE", "offline during renewal")
+
+    with pytest.raises(WikiError, match="UPSTREAM_UNAVAILABLE"):
+        service.cached("courses", 0, expire)

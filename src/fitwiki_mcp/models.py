@@ -133,3 +133,10 @@ class NamespaceListing(Listing):
     namespace_id: str
     source_url: str
     namespace_exists: bool | None
+
+
+class AuthStatus(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    configured_source: Literal["none", "disabled", "environment", "dotenv", "keyring"]
+    last_outcome: Literal["untested", "authenticated", "required", "failed", "error"]
+    next_step: str

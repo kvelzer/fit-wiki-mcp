@@ -10,6 +10,11 @@ FIXTURES = Path(__file__).parent / "fixtures"
 
 
 class FakeClient:
+    authenticated = True
+
+    def ensure_authenticated(self):
+        pass
+
     def __init__(self):
         self.calls = []
         self.error = None

@@ -60,6 +60,12 @@ class Cache:
         except (FileNotFoundError, ValueError, OSError):
             return None
 
+    def discard(self, key: str) -> None:
+        path = self.path(key)
+        if path.is_symlink():
+            raise WikiError("STORAGE_ERROR", "Refusing symbolic-link cache entry.")
+        path.unlink(missing_ok=True)
+
     def put(self, key: str, value: dict) -> dict:
         entry = {"stored_at": time.time(), "value": value}
         atomic_json(self.path(key), entry)

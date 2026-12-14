@@ -31,6 +31,9 @@ async def run(mode: str) -> dict:
                 raise RuntimeError(f"{name}: {result.content[0].text}")
             return result
 
+        status = (await call("auth_status")).structured_content
+        assert status["last_outcome"] == "untested"
+        assert status["configured_source"] in {"environment", "dotenv", "keyring"}
         namespaces = []
         for namespace in ["škola", "škola:státnice", "škola:předměty:bi-pst"]:
             listing = (
@@ -39,6 +42,9 @@ async def run(mode: str) -> dict:
             assert listing["total"] > 0
             namespaces.append({"namespace": namespace, "total": listing["total"]})
         report["namespaces"] = namespaces
+        status = (await call("auth_status")).structured_content
+        assert status["last_outcome"] == "authenticated"
+        report["authenticated"] = True
         # Exercise every catalog page, not just the first 30 courses.
         first = (await call("list_courses", limit=50)).structured_content
         courses = list(first["items"])

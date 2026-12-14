@@ -2,6 +2,7 @@
 
 import hashlib
 import os
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -26,6 +27,9 @@ class Config:
     max_pixels: int = 20_000_000
     base_url: str = "https://fit-wiki.cz"
 
+    source: str = "none"
+    password_provider: Callable[[], str] | None = field(default=None, repr=False)
+
     @property
     def account_key(self) -> str:
         return hashlib.sha256(f"{self.base_url}\0{self.username}".encode()).hexdigest()[:24]
@@ -38,25 +42,52 @@ class Config:
     def from_env(cls, env_file: Path | None = None) -> "Config":
         if env_file is None:
             explicit = os.environ.get("FITWIKI_ENV_FILE")
-            checkout = Path(__file__).resolve().parents[2] / ".env"
-            env_file = (
-                Path(explicit)
-                if explicit
-                else (checkout if checkout.is_file() else Path.cwd() / ".env")
+            checkout = Path(__file__).resolve().parents[2]
+            if explicit:
+                env_file = Path(explicit)
+            elif (checkout / "mcp_server.py").is_file() and (
+                checkout / "src" / "fitwiki_mcp"
+            ).is_dir():
+                env_file = checkout / ".env"
+        # A password may contain literal ${...}. Never expand process secrets into other settings.
+        try:
+            values = (
+                dotenv_values(env_file, interpolate=False)
+                if env_file and env_file.is_file()
+                else {}
             )
-        values = dotenv_values(env_file) if env_file.is_file() else {}
+        except (OSError, UnicodeError):
+            raise WikiError(
+                "CONFIG_ERROR", "Could not read the configured UTF-8 environment file."
+            ) from None
 
-        def get(name: str, default: str = "", alias: str | None = None) -> str:
-            for source in (os.environ, values):
-                for key in (name, alias):
-                    if key and key in source and source[key] is not None:
-                        return str(source[key])
-            return default
+        def get(name: str, default: str) -> str:
+            return os.environ.get(name, values.get(name) or default)
 
+        def credentials() -> tuple[str, str, str]:
+            for label, source in (("environment", os.environ), ("dotenv", values)):
+                for prefix in ("FITWIKI", "COURSES"):
+                    user, password = prefix + "_USERNAME", prefix + "_PASSWORD"
+                    if user not in source and password not in source:
+                        continue
+                    u, p = source.get(user) or "", source.get(password) or ""
+                    if not u and not p:
+                        if label == "environment":
+                            return "disabled", "", ""
+                        continue
+                    if not u.strip() or not p:
+                        raise WikiError(
+                            "CONFIG_ERROR", f"Set both {user} and {password} in the same source."
+                        )
+                    return label, u, p
+            return "none", "", ""
+
+        source, username, password = credentials()
         try:
             result = cls(
-                username=get("FITWIKI_USERNAME", alias="COURSES_USERNAME"),
-                password=get("FITWIKI_PASSWORD", alias="COURSES_PASSWORD"),
+                source=source,
+                username=username,
+                password=password,
                 data_dir=Path(get("FITWIKI_DATA_DIR", str(Path.home() / ".cache" / "fitwiki-mcp")))
                 .expanduser()
                 .resolve(),

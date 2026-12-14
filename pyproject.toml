@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "fitwiki-mcp"
-version = "0.2.0"
+version = "0.3.0"
 description = "Read-only MCP server for FIT Wiki with course search, discussions, PDF reading, and local OCR."
 readme = "README.md"
 license = "MIT"
@@ -12,7 +12,7 @@ license-files = ["LICENSE"]
 requires-python = ">=3.11"
 dependencies = [
   "mcp>=2,<3", "requests>=2.32,<3", "beautifulsoup4>=4.13,<5",
-  "markdownify>=1.2,<2", "python-dotenv>=1.1,<2", "Pillow>=11,<14",
+  "markdownify>=1.2,<2", "python-dotenv>=1.1,<2", "Pillow>=11,<14", "keyring>=25.7,<26",
 ]
 
 [project.optional-dependencies]

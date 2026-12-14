@@ -69,7 +69,8 @@ def validate_request(
             and payload.get("do") == "login"
             and "u" in payload
             and "p" in payload
-            and "call" not in payload
+            and set(payload) <= {"u", "p", "do", "sectok", "id"}
+            and set(query) <= {"id", "do"}
             and all(action == "login" for action in actions)
         )
         if not (index or login):
@@ -91,9 +92,16 @@ class WikiClient:
         self.lock = threading.RLock()
         self.authenticated = False
         self._last_request = 0.0
+        self.outcome = "untested"
+        self.closed = False
 
     def close(self) -> None:
-        self.session.close()
+        with self.lock:
+            self.closed = True
+            self.authenticated = False
+            if hasattr(self.session, "cookies"):
+                self.session.cookies.clear()
+            self.session.close()
 
     def _send(
         self,
@@ -189,33 +197,79 @@ class WikiClient:
                 time.sleep(2**attempt)
         raise AssertionError("unreachable")
 
+    def ensure_authenticated(self) -> None:
+        with self.lock:
+            if not self.authenticated:
+                self.login()
+
     def login(self) -> None:
         with self.lock:
-            self.authenticated = False
-            if not self.config.username or not self.config.password:
-                raise WikiError(
-                    "AUTH_REQUIRED",
-                    "Set FITWIKI_USERNAME/FITWIKI_PASSWORD (or COURSES aliases) in the server environment or .env.",
-                )
-            response = self._send("GET", self.config.base_url + "/obsah?do=login")
-            soup = BeautifulSoup(response.text, "html.parser")
-            form = soup.select_one("form#dw__login")
-            if form is None:
-                raise WikiError("AUTH_FAILED", "Wiki login form could not be found.")
-            action = urljoin(response.url, form.get("action", ""))
-            fields = {
-                el["name"]: el.get("value", "") for el in form.select('input[type="hidden"][name]')
-            }
-            fields.update({"u": self.config.username, "p": self.config.password})
-            result = self._send("POST", action, data=fields)
-            if html_state(result.text) != "ok" or not re.search(
-                r"do[=\%]+(?:logout|3Dlogout)", result.text, re.I
-            ):
+            if self.closed:
+                raise WikiError("IDENTITY_CHANGED", "Wiki account changed. Retry.", retryable=True)
+            if self.outcome == "failed":
                 raise WikiError(
                     "AUTH_FAILED",
-                    "FIT Wiki login failed; check the configured wiki account and its activation.",
+                    "Correct the configured account or run fitwiki-mcp login before retrying.",
                 )
+            self.authenticated = False
+            try:
+                self._login()
+            except WikiError as exc:
+                if exc.code == "AUTH_FAILED":
+                    self.outcome = "failed"
+                elif exc.code == "AUTH_REQUIRED":
+                    self.outcome = "required"
+                else:
+                    self.outcome = "error"
+                raise
             self.authenticated = True
+            self.outcome = "authenticated"
+
+    def _login(self) -> None:
+        password = (
+            self.config.password_provider()
+            if self.config.password_provider
+            else self.config.password
+        )
+        if not self.config.username or not password:
+            raise WikiError(
+                "AUTH_REQUIRED",
+                "Run fitwiki-mcp login in a terminal or set both FITWIKI_USERNAME and FITWIKI_PASSWORD.",
+            )
+        if hasattr(self.session, "cookies"):
+            self.session.cookies.clear()
+        response = self._send("GET", self.config.base_url + "/obsah?do=login")
+        soup = BeautifulSoup(response.text, "html.parser")
+        form = soup.select_one("form#dw__login")
+        if form is None:
+            raise WikiError("PARSE_ERROR", "Wiki login form could not be found.")
+        action = urljoin(response.url, form.get("action", ""))
+        fields = {
+            el["name"]: el.get("value", "") for el in form.select('input[type="hidden"][name]')
+        }
+        if fields.get("do") != "login" or "sectok" not in fields:
+            raise WikiError("PARSE_ERROR", "The wiki login form has changed.")
+        fields.update({"u": self.config.username, "p": password})
+        try:
+            result = self._send("POST", action, data=fields)
+        except WikiError as exc:
+            if exc.code == "AUTH_REQUIRED":
+                raise WikiError("AUTH_FAILED", "Wiki credentials rejected.") from None
+            raise
+        state = html_state(result.text)
+        if state == "login":
+            raise WikiError(
+                "AUTH_FAILED", "Wiki login failed. Check the wiki account and its activation."
+            )
+        if state == "denied":
+            raise WikiError("ACCESS_DENIED", "Wiki denied access after sign-in.")
+        page = BeautifulSoup(result.text, "html.parser")
+        if state != "ok" or not any(
+            same_origin(urljoin(result.url, link["href"]))
+            and parse_qs(urlsplit(link["href"]).query).get("do") == ["logout"]
+            for link in page.select("a[href]")
+        ):
+            raise WikiError("PARSE_ERROR", "Could not verify the wiki sign-in response.")
 
     def get(self, url: str, *, params: dict | None = None, attachment: bool = False) -> Response:
         return self._read("GET", url, params=params, attachment=attachment)
@@ -238,8 +292,7 @@ class WikiClient:
         attachment: bool = False,
     ) -> Response:
         with self.lock:
-            if not self.authenticated:
-                self.login()
+            self.ensure_authenticated()
             for attempt in range(2):
                 try:
                     response = self._send(
@@ -252,9 +305,12 @@ class WikiClient:
                         else self.config.html_limit,
                     )
                 except WikiError as exc:
-                    if exc.code == "AUTH_REQUIRED" and attempt == 0:
-                        self.login()
-                        continue
+                    if exc.code == "AUTH_REQUIRED":
+                        self.authenticated = False
+                        self.outcome = "required"
+                        if attempt == 0:
+                            self.login()
+                            continue
                     raise
                 if "html" in response.content_type or response.body.lstrip().lower().startswith(
                     (b"<!doctype html", b"<html")
@@ -262,6 +318,7 @@ class WikiClient:
                     state = html_state(response.text)
                     if state == "login":
                         self.authenticated = False
+                        self.outcome = "required"
                         if attempt == 0:
                             self.login()
                             continue

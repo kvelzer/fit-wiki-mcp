@@ -137,6 +137,16 @@ class Attachments:
             value, meta = self.service.cached("attachment:" + ident, 0, fetch, True)
         return {**value, "metadata": meta}
 
+    @staticmethod
+    def _child_env() -> dict[str, str]:
+        child_env = {
+            key: value
+            for key, value in os.environ.items()
+            if not key.startswith(CHILD_ENV_BLOCKLIST_PREFIXES)
+        }
+        child_env["OMP_THREAD_LIMIT"] = "1"
+        return child_env
+
     def _run(
         self, args: list[str], *, timeout: float = 15, max_output: int = 2 * 1024 * 1024
     ) -> bytes:
@@ -149,12 +159,6 @@ class Attachments:
         limiter = shutil.which("prlimit")
         if limiter:
             command = [limiter, "--as=1073741824", "--fsize=16777216", "--cpu=40", "--", *command]
-        child_env = {
-            key: value
-            for key, value in os.environ.items()
-            if not key.startswith(CHILD_ENV_BLOCKLIST_PREFIXES)
-        }
-        child_env["OMP_THREAD_LIMIT"] = "1"
         with tempfile.TemporaryFile(dir=self.root) as output:
             try:
                 result = subprocess.run(
@@ -163,7 +167,7 @@ class Attachments:
                     stderr=subprocess.DEVNULL,
                     timeout=max(0.1, timeout),
                     check=False,
-                    env=child_env,
+                    env=self._child_env(),
                 )
             except subprocess.TimeoutExpired:
                 raise WikiError(
@@ -313,7 +317,11 @@ class Attachments:
                 flag = "--version" if executable == "tesseract" else "-v"
                 try:
                     proc = subprocess.run(
-                        [binary, flag], capture_output=True, timeout=5, check=False
+                        [binary, flag],
+                        capture_output=True,
+                        timeout=5,
+                        check=False,
+                        env=self._child_env(),
                     )
                     version = (
                         (proc.stdout or proc.stderr)
