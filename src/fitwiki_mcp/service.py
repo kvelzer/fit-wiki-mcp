@@ -83,20 +83,58 @@ class Service:
     def close(self) -> None:
         self.client.close()
 
-    def _forget_denied(self, key: str) -> None:
-        # Page export and discussion are separate representations of the same protected page.
+    @staticmethod
+    def _page_source(key: str) -> str | None:
+        if key == "courses":
+            return "škola:předměty"
+        if key.startswith(("page:", "comments:v1:")):
+            return key.removeprefix("comments:v1:").removeprefix("page:")
+        return None
+
+    def _replace_refs(self, key: str, value: dict) -> None:
+        # Record the full source snapshot, regardless of filters or pagination.
+        ident = self._page_source(key)
+        if not ident or key == "courses":
+            return
+        if key.startswith("page:"):
+            kind = "page"
+            ids = {link["id"] for link in value.get("links", []) if link["kind"] == "attachment"}
+        else:
+            kind = "comments"
+            ids = {a["attachment_id"] for c in value.get("items", []) for a in c["attachments"]}
+        forward = "linked_media:" + key
+        old = self.cache.get(forward)
+        previous = set(old["value"]["ids"]) if old else set()
+        for aid in previous ^ ids:
+            reverse = "media_refs:" + aid
+            entry = self.cache.get(reverse)
+            refs = entry["value"] if entry else {}
+            pages = set(refs.get(kind, []))
+            if aid in ids:
+                pages.add(ident)
+            else:
+                pages.discard(ident)
+            refs[kind] = sorted(pages)
+            refs["pages"] = sorted(set(refs.get("page", [])) | set(refs.get("comments", [])))
+            self.cache.put(reverse, refs)
+        if previous != ids:
+            self.cache.put(forward, {"ids": sorted(ids)})
+
+    def _forget_denied(self, key: str, code: str) -> None:
         keys = {key}
-        if key == "courses" or key.startswith(("page:", "comments:v1:")):
-            ident = (
-                "škola:předměty"
-                if key == "courses"
-                else key.removeprefix("comments:v1:").removeprefix("page:")
-            )
+        ident = self._page_source(key)
+        if ident:
+            self.cache.put("blocked:" + ident, {"code": code})
             keys.update({"page:" + ident, "comments:v1:" + ident})
             if ident == "škola:předměty":
                 keys.add("courses")
         for entry in keys:
             self.cache.discard(entry)
+            self._replace_refs(entry, {})
+
+    def page_blocked(self, ident: str) -> bool:
+        # A damaged marker still means the page needs to be revalidated.
+        return self.cache.path("blocked:" + ident).exists()
 
     def cached(
         self, key: str, ttl: int, loader: Callable[[], dict], refresh: bool = False
@@ -104,28 +142,45 @@ class Service:
         with self.lock:
             # A username-derived cache directory is not proof of identity.
             self.client.ensure_authenticated()
-            old = self.cache.get(key)
+            ident = self._page_source(key)
+            marker = "blocked:" + ident if ident else None
+            blocked = self.cache.get(marker) if marker else None
+            old = None if ident and self.page_blocked(ident) else self.cache.get(key)
             hit = old and not refresh and time.time() - old["stored_at"] < ttl
             stale, warning = False, []
             if hit:
                 entry, status = old, "hit"
             else:
                 try:
-                    entry = self.cache.put(key, loader())
+                    value = loader()
+                    with self.cache.updating():
+                        current = self.cache.get(marker) if marker else None
+                        if current and current != blocked:
+                            raise WikiError(
+                                current["value"]["code"], "Access changed during the read."
+                            )
+                        self._replace_refs(key, value)
+                        entry = self.cache.put(key, value)
+                        if marker:
+                            self.cache.discard(marker)
                     status = "refreshed" if old else "miss"
                 except WikiError as exc:
-                    if exc.code == "ACCESS_DENIED":
-                        self._forget_denied(key)
+                    if exc.code in {"ACCESS_DENIED", "NOT_FOUND"}:
+                        with self.cache.updating():
+                            self._forget_denied(key, exc.code)
                     if (
                         not old
                         or exc.code not in {"UPSTREAM_UNAVAILABLE", "RATE_LIMITED"}
                         or not self.client.authenticated
+                        or self.cache.get(key) != old
                     ):
                         raise
                     entry, status, stale = old, "stale", True
                     warning = [
                         f"Serving an older copy because {exc.code}; use refresh when the wiki is available."
                     ]
+            if ident and self.page_blocked(ident):
+                raise WikiError("ACCESS_DENIED", "Access changed during the read.")
             meta = {
                 "fetched_at": datetime.fromtimestamp(entry["stored_at"], UTC).isoformat(),
                 "cache_status": status,
@@ -138,9 +193,25 @@ class Service:
     def paginate(
         self, values, key: str, cursor: str | None, limit: int
     ) -> tuple[object, str | None]:
+        window, next_cursor = self._window(len(values), fingerprint(values), key, cursor, limit)
+        return values[window], next_cursor
+
+    def paginate_text(
+        self, text: str, key: str, cursor: str | None, max_chars: int
+    ) -> tuple[str, str | None]:
+        # Hash incrementally without building and JSON-encoding every text chunk.
+        digest = hashlib.sha256()
+        for start in range(0, len(text), 65536):
+            digest.update(text[start : start + 65536].encode())
+        count = (len(text) + max_chars - 1) // max_chars
+        window, next_cursor = self._window(count, digest.hexdigest(), key, cursor, 1)
+        return text[window.start * max_chars : window.stop * max_chars], next_cursor
+
+    def _window(
+        self, total: int, snapshot: str, key: str, cursor: str | None, limit: int
+    ) -> tuple[slice, str | None]:
         if not 1 <= limit <= 50:
             raise WikiError("INVALID_ARGUMENT", "limit must be between 1 and 50.")
-        snapshot = fingerprint(values)
         offset = 0
         if cursor:
             try:
@@ -153,16 +224,16 @@ class Service:
                 if payload["key"] != fingerprint(key) or payload["snapshot"] != snapshot:
                     raise ValueError
                 offset = payload["offset"]
-                if type(offset) is not int or offset < 0 or offset > len(values):
+                if type(offset) is not int or offset < 0 or offset > total:
                     raise ValueError
             except (ValueError, KeyError, TypeError, UnicodeError):
                 raise WikiError(
                     "INVALID_CURSOR",
                     "Cursor is invalid, expired after server restart, or its source changed. Start again without cursor.",
                 ) from None
-        output = values[offset : offset + limit]
+        output = slice(offset, min(offset + limit, total))
         next_cursor = None
-        if offset + limit < len(values):
+        if offset + limit < total:
             payload = {"key": fingerprint(key), "snapshot": snapshot, "offset": offset + limit}
             encoded = base64.urlsafe_b64encode(json.dumps(payload).encode()).decode().rstrip("=")
             next_cursor = (
@@ -197,8 +268,8 @@ class Service:
             "metadata": meta,
         }
 
-    def resolve_course(self, value: str) -> dict:
-        courses, _ = self.catalog()
+    def resolve_course(self, value: str) -> tuple[dict, dict]:
+        courses, meta = self.catalog()
         matches = [
             c
             for c in courses
@@ -217,7 +288,14 @@ class Service:
                 "NOT_FOUND",
                 "Course not found in the wiki catalog; use list_courses to discover its exact identifier.",
             )
-        return matches[0]
+        return matches[0], meta
+
+    @staticmethod
+    def _merge_meta(meta: dict, dependency: dict) -> None:
+        if dependency["stale"]:
+            meta.update(stale=True, cache_status="stale")
+        meta["fetched_at"] = min(meta["fetched_at"], dependency["fetched_at"])
+        meta["warnings"].extend(dependency["warnings"])
 
     def full_page(
         self, ident: str, refresh: bool = False, ttl: int | None = None
@@ -230,16 +308,6 @@ class Service:
             lambda: parse_page(self.client.get(page_url(ident, True)).text, source, ident),
             refresh,
         )
-        # Media namespaces are independent of the courses that link to them.
-        with self.lock:
-            for link in value["links"]:
-                if link["kind"] != "attachment":
-                    continue
-                key = "media_refs:" + link["id"]
-                previous = self.cache.get(key)
-                pages = previous["value"]["pages"] if previous else []
-                if ident not in pages:
-                    self.cache.put(key, {"pages": sorted(set(pages + [ident]))})
         return value, meta
 
     def get_page(
@@ -249,6 +317,7 @@ class Service:
         cursor: str | None = None,
         max_chars: int = 20000,
         refresh: bool = False,
+        links_cursor: str | None = None,
     ) -> dict:
         if not 100 <= max_chars <= 30000:
             raise WikiError("INVALID_ARGUMENT", "max_chars must be between 100 and 30000.")
@@ -258,15 +327,13 @@ class Service:
             if section
             else page["markdown"]
         )
-        # The cursor paginator uses bounded chunks as its sequence; changed max_chars invalidates the key.
-        chunks = [text[i : i + max_chars] for i in range(0, len(text), max_chars)]
-        selected, next_cursor = self.paginate(
-            chunks, f"page:{page['page_id']}:{section}:{max_chars}", cursor, 1
+        selected, next_cursor = self.paginate_text(
+            text, fingerprint(["page", page["page_id"], section, max_chars]), cursor, max_chars
         )
         result = {k: v for k, v in page.items() if k != "markdown"}
         result.update(
             {
-                "markdown": selected[0] if selected else "",
+                "markdown": selected,
                 "total_chars": len(text),
                 "comments_tool": "get_comments",
                 "next_cursor": next_cursor,
@@ -274,12 +341,13 @@ class Service:
             }
         )
         meta["warnings"] += page["warnings"]
-        # A long page's link list can itself overwhelm the context; return a bounded preview.
-        result["links"] = page["links"][:100]
+        result["links"], result["next_links_cursor"] = self.paginate(
+            page["links"], f"links:{page['page_id']}", links_cursor, 50
+        )
         result["links_total"] = len(page["links"])
-        if len(page["links"]) > 100:
+        if result["next_links_cursor"]:
             meta["warnings"].append(
-                "Link preview limited to 100; use list_pages for the complete navigation."
+                "Pass next_links_cursor as links_cursor to get_page for remaining links."
             )
         return result
 
@@ -345,30 +413,32 @@ class Service:
             comments = [c for c in comments if c["comment_id"] == comment_id]
             if not comments:
                 raise WikiError("NOT_FOUND", "Comment not found for this page/filter.")
-        parts = []
-        with self.lock:
-            for comment in comments:
-                for attachment in comment["attachments"]:
-                    key = "media_refs:" + attachment["attachment_id"]
-                    previous = self.cache.get(key)
-                    pages = previous["value"]["pages"] if previous else []
-                    if ident not in pages:
-                        self.cache.put(key, {"pages": sorted(set(pages + [ident]))})
-                text = comment["markdown"]
-                chunks = [text[i : i + max_chars] for i in range(0, len(text), max_chars)] or [""]
-                for index, chunk in enumerate(chunks, 1):
-                    parts.append(
-                        {
-                            **comment,
-                            "markdown": chunk,
-                            "part": index,
-                            "parts": len(chunks),
-                            "total_chars": len(text),
-                        }
-                    )
-        items, next_cursor = self.paginate(
-            parts, f"comments:{ident}:{author}:{comment_id}:{max_chars}", cursor, limit
+        counts = [max(1, (len(c["markdown"]) + max_chars - 1) // max_chars) for c in comments]
+        total_parts = sum(counts)
+        window, next_cursor = self._window(
+            total_parts,
+            fingerprint(comments),
+            fingerprint(["comments", ident, author, comment_id, max_chars]),
+            cursor,
+            limit,
         )
+        items = []
+        start = 0
+        for comment, count in zip(comments, counts, strict=True):
+            if start >= window.stop:
+                break
+            text = comment["markdown"]
+            for part in range(max(0, window.start - start), min(count, window.stop - start)):
+                items.append(
+                    {
+                        **comment,
+                        "markdown": text[part * max_chars : (part + 1) * max_chars],
+                        "part": part + 1,
+                        "parts": count,
+                        "total_chars": len(text),
+                    }
+                )
+            start += count
         if any(c["attachments"] for c in comments):
             meta["warnings"].append(
                 "Comments include attachments; their images/text are not automatically transcribed. Use read_attachment/get_material_image with attachment_id."
@@ -380,7 +450,7 @@ class Service:
             "items": items,
             "total": len(comments),
             "page_total": page_total,
-            "total_parts": len(parts),
+            "total_parts": total_parts,
             "next_cursor": next_cursor,
             "metadata": meta,
         }
@@ -388,8 +458,9 @@ class Service:
     def get_course_index(
         self, course_id: str, cursor: str | None = None, limit: int = 30, refresh: bool = False
     ) -> dict:
-        course = self.resolve_course(course_id)
+        course, catalog_meta = self.resolve_course(course_id)
         page, meta = self.full_page(course["course_id"], refresh, self.config.index_ttl)
+        self._merge_meta(meta, catalog_meta)
         items, next_cursor = self.paginate(
             page["links"], "index:" + course["course_id"], cursor, limit
         )
@@ -410,8 +481,9 @@ class Service:
         limit: int = 30,
         refresh: bool = False,
     ) -> dict:
-        course = self.resolve_course(course_id)
+        course, catalog_meta = self.resolve_course(course_id)
         page, meta = self.full_page(course["course_id"], refresh, self.config.index_ttl)
+        self._merge_meta(meta, catalog_meta)
         allowed = None
         if section_id:
             if not any(s["section_id"] == section_id for s in page["sections"]):
@@ -454,7 +526,7 @@ class Service:
                 "INVALID_ARGUMENT",
                 "Use plain search terms or quoted phrases, without namespace/query operators.",
             )
-        course = self.resolve_course(course_id) if course_id else None
+        course, catalog_meta = self.resolve_course(course_id) if course_id else (None, None)
         scope = course["course_id"].removesuffix(":obsah") if course else "škola"
         upstream_url = self.config.base_url + "/doku.php"
         query_key = f"search:{scope}:{query}"
@@ -472,7 +544,7 @@ class Service:
             },
             refresh,
         )
-        values = list(result["items"])
+        values = [item for item in result["items"] if not self.page_blocked(item["page_id"])]
         if course:
             # DokuWiki namespace filters exclude the namespace's own root page.
             page, page_meta = self.full_page(course["course_id"], refresh)
@@ -493,8 +565,8 @@ class Service:
                         "origin": "course_index",
                     },
                 )
-            meta["stale"] |= page_meta["stale"]
-            meta["warnings"] += page_meta["warnings"]
+            self._merge_meta(meta, catalog_meta)
+            self._merge_meta(meta, page_meta)
         ocr, count = self.attachments.search_transcriptions(query, scope)
         values.extend(ocr)
         items, next_cursor = self.paginate(values, query_key, cursor, limit)

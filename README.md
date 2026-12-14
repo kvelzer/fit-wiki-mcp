@@ -4,7 +4,7 @@ Osobní MCP server pro **studentskou, neoficiální [FIT Wiki](https://fit-wiki.
 
 ## Instalace
 
-Ověřeno na Linuxu a Pythonu 3.14; balíček vyžaduje Python 3.11+. Z kořene projektu:
+Balíček i připnuté závislosti vyžadují **Python 3.11.5 nebo novější**. Z kořene projektu spusť následující příkazy.
 
 ```bash
 python3 -m venv .venv
@@ -40,7 +40,7 @@ Na Linuxu je potřeba dostupná služba Secret Service, například GNOME Keyrin
 
 `status` ukazuje zdroj údajů a existenci záznamu o přihlášení. `--doctor` navíc zkontroluje dostupnost backendu a místních nástrojů. Tyto příkazy neověřují heslo na wiki. Pro stav běžícího procesu použij nástroj `auth_status`. Hodnota `untested` je po startu očekávaná.
 
-Pro lokální odhlášení spusť `.venv/bin/fitwiki-mcp logout`. Příkaz odstraní z klíčenky uloženou dvojici. Stažené materiály i přepisy zůstanou na disku. V případě chyby při mazání odemkni klíčenku a zopakuj `logout`.
+Pro lokální odhlášení spusť `.venv/bin/fitwiki-mcp logout`. Příkaz ověří a odstraní z klíčenky uloženou dvojici i při ztrátě nebo poškození obsahu místního souboru s revizí. Stažené materiály i přepisy zůstanou na disku. V případě chyby při mazání odemkni klíčenku a zopakuj `logout`.
 
 Pro koordinaci klientů slouží zámek a náhodná revize v `~/.config/fitwiki-mcp/` nebo `$XDG_CONFIG_HOME/fitwiki-mcp/`. Soubory neobsahují uživatelské jméno, heslo ani cookies. Používej stejný adresář ve všech klientech. Při přihlášení jiného účtu nebo odhlášení přes CLI se změna projeví při dalším volání. Začni znovu bez předchozích kurzorů.
 
@@ -57,7 +57,16 @@ Přednost má prostředí procesu, potom `.env` a nakonec klíčenka. V jednom z
 
 **Přechod z dřívější verze** funguje bez zásahu, pokud máš kompletní dvojici v prostředí nebo v projektovém `.env`. Pro přechod na klíčenku po úspěšném `login` odstraň přihlašovací proměnné ze staré konfigurace a restartuj příslušné klienty. `logout` nemění prostředí ani `.env`, takže explicitní údaje zůstanou aktivní.
 
-Spusť `.venv/bin/python mcp_server.py` nebo `.venv/bin/fitwiki-mcp` bez argumentů. Server čeká na zprávy přes stdio a diagnostiku posílá na stderr. Launcher i editovatelná instalace najdou projektový `.env` i z jiného pracovního adresáře. Pro instalaci z balíčku nastav `FITWIKI_ENV_FILE` na absolutní cestu. Verze 0.3 už nehledá cizí `.env` v aktuálním pracovním adresáři.
+Spusť `.venv/bin/python mcp_server.py` nebo `.venv/bin/fitwiki-mcp` bez argumentů. Server čeká na zprávy přes stdio a diagnostiku posílá na stderr. Launcher i editovatelná instalace najdou projektový `.env` i z jiného pracovního adresáře. Pro instalaci z balíčku nastav `FITWIKI_ENV_FILE` na absolutní cestu. Pokud výslovně zadaný soubor chybí a proces nepředal údaje, server vrátí `CONFIG_ERROR`. Výchozí projektový `.env` může chybět. Server nehledá cizí `.env` v aktuálním pracovním adresáři.
+
+### Přechod z 0.3 na 0.4
+
+Po aktualizaci restartuj server a obnov seznam nástrojů v klientovi. U vlastních integrací uprav volání podle těchto bodů.
+
+- Při každém volání `save_transcription` předej `partial`. Pro výřez nebo neúplný přepis použij `true`, pro celou stranu `false`. Při vynechání pole se nic neuloží.
+- Výstupem uložení je potvrzení s `source_hash`, `total_chars`, číslem strany a původem přepisu. Pole `text` bylo odebráno. Kompletní přepis získáš přes `read_attachment` v režimu `auto`. Uložení může vyžadovat přihlášení a stažení originálu pro kontrolu.
+- `get_page` vrací nejvýše 50 strukturovaných odkazů najednou. Další načteš pomocí `links_cursor`.
+- Dřívější klientské přepisy zůstávají na disku. Po změně parseru se znovu načtou stránky a diskuse. Pro hledání sdílených příloh podle předmětu znovu otevři odkazující stránky a diskuse. Automatické přepisy z PDF a OCR se do hledání znovu zařadí po přečtení příslušných stran novou verzí.
 
 ## Klienti
 
@@ -82,17 +91,23 @@ Generátor jen vypíše konfiguraci; fragment sluč se stávající konfigurací
 | `get_namespace_index(namespace?, cursor?, limit?, refresh?)` | Přímé podstránky a podnamespaces ve studijním stromu; výchozí `škola` |
 | `get_course_index(course_id, cursor?, limit?, refresh?)` | Hierarchie sekcí a seznam odkazů předmětu |
 | `list_pages(course_id, section_id?, cursor?, limit?, refresh?)` | Odkazy vybrané sekce včetně podsekcí, stránek i příloh |
-| `get_page(page_id, section?, cursor?, max_chars?, refresh?)` | Markdown, zdroj a pokračování dlouhé stránky |
+| `get_page(page_id, section?, cursor?, max_chars?, refresh?, links_cursor?)` | Markdown, zdroj a pokračování dlouhé stránky |
 | `get_comments(page_id, author?, comment_id?, cursor?, limit?, max_chars?, refresh?)` | Komentáře včetně autora, data, odpovědí, skrytého obsahu a příloh |
 | `search(query, course_id?, cursor?, limit?, refresh?)` | Wiki fulltext a již získané přepisy; bez předmětu studijní namespace `škola` |
 | `download_attachment(attachment_id, refresh?)` | Originál přílohy v soukromém lokálním úložišti |
-| `read_attachment(attachment_id, page?, mode?, max_chars?, cursor?, end_page?)` | PDF (jedna strana či nativní rozsah až 20 stran), obrázek nebo UTF-8 text: přepis, nativní text nebo lokální OCR |
+| `read_attachment(attachment_id, page?, mode?, max_chars?, cursor?, end_page?)` | PDF (jedna strana či rozsah až 20 stran), obrázek nebo UTF-8 text: přepis, nativní text nebo lokální OCR |
 | `get_material_image(attachment_id, page?, region?)` | Skutečný obrazový blok MCP pro model klienta, plus hash originálu |
-| `save_transcription(attachment_id, page, text, source_hash, model?, partial?)` | Uložení neověřeného přepisu modelu lokálně pro další čtení/hledání |
+| `save_transcription(attachment_id, page, text, source_hash, partial, model?)` | Uložení neověřeného přepisu modelu lokálně pro další čtení/hledání |
 
 Začni `list_courses(query="BI-DBS")`, použij vrácené `course_id` v `get_course_index`, vyber sekci a načti stránku či přílohu z vráceného odkazu. Identifikátory předávej přesně, například `škola:předměty:bi-dbs`; neodvozuj URL jen ze zkratky.
 
-Seznamy vracejí `next_cursor`, dlouhý text rovněž. Kurzor je vázaný na dotaz, obsah a proces serveru; po restartu či změně obsahu začni znovu bez něj. `read_attachment` používá čísla stran od 1, podporuje i rozsah `page..end_page` (nejvýše 20 stran pro nativní PDF), čte rovněž UTF-8 textové/zdrojové přílohy a vrací `next_page`. `mode` je `auto`, `native` nebo `local_ocr`.
+Seznamy i dlouhý text vracejí `next_cursor`. Kurzor je vázaný na dotaz, obsah a proces serveru. Po restartu či změně obsahu začni znovu bez něj. U `get_page` má seznam odkazů vlastní stránkování. Celkový počet udává `links_total`. Hodnotu `next_links_cursor` předej jako `links_cursor` pro stejnou stránku. Platí to i pro podstránky a státnicové archivy mimo katalog.
+
+`read_attachment` čísluje strany od 1. Nejdřív dočti text pomocí `next_cursor`, potom pokračuj přes `next_page`. Pro PDF lze zadat rozsah `page..end_page` do 20 stran. V `page_sources` najdeš pro každou stranu metodu, model, varování a příznaky `verified` a `needs_vision`. Rozsah s různými metodami má `method=mixed`.
+
+- `auto` upřednostní existující úplný přepis i u textové přílohy. Jinak čte původní text. Nové OCR zkouší jen při čtení jedné strany.
+- `native` čte přímo text PDF nebo soubor UTF-8. Obrázek či prázdná strana mohou vyžadovat vidění.
+- `local_ocr` vynutí lokální OCR jediné strany PDF nebo obrázku.
 
 Fulltext přijímá běžná slova a uvozované fráze, nikoliv operátory pro změnu namespace. Vlastní index předmětu se prohledává zvlášť, protože jej wiki namespace filtr nezahrnuje. Výsledek rozlišuje `wiki_fulltext`, `course_index` a `local_transcription`. Pole `metadata.partial` upozorňuje, že OCR index pokrývá jen již zpracované materiály a úplnost cizího wiki indexu nelze zaručit.
 
@@ -124,10 +139,10 @@ Přílohy jsou v `attachments` s hotovým `attachment_id` pro `read_attachment` 
 
 ### OCR a model s viděním
 
-1. `read_attachment` nejdřív využije text PDF. U skenu/obrázku použije lokální Tesseract `ces+eng`; smíšená PDF označí varováním o rastrovém obsahu.
+1. Začni s `read_attachment` v režimu `auto`. Pro nové skeny a obrázky používá lokální Tesseract `ces+eng`. U smíšených PDF upozorní na rastrový obsah.
 2. Pro rukopis, vzorce, diagramy nebo nejistý výsledek zavolej `get_material_image`. Vrací obrazový blok, ne pouze cestu či base64 v textu.
 3. Model **připojeného klienta** přepíše obraz do Markdown/LaTeXu, označí nečitelné části a uloží přepis přes `save_transcription` s vráceným `source_hash`.
-4. U výřezu nastav `partial=true`. Částečný přepis nepřepíše celostránkový záznam. Přepisy jsou vždy `verified=false` a originál zůstane dostupný.
+4. U výřezu nebo neúplného přepisu nastav `partial=true`, u úplné strany `partial=false`. Částečný přepis nepřepíše celostránkový záznam. Přepisy jsou vždy `verified=false` a originál zůstane dostupný.
 
 `region` je `[left, top, right, bottom]` v rozsahu 0..1. Obraz pro klienta má nejvýše 2000 px na delší straně; pro drobné písmo použij výřez. Lokální render/OCR běží po jedné straně a s omezeným časem, velikostí a souběžností. Nečitelný sken může vrátit `status=needs_vision` místo vymyšleného textu.
 
@@ -137,9 +152,11 @@ Server nevolá samostatné OCR API. Model klienta však může běžet u vzdále
 
 Výchozí úložiště je `~/.cache/fitwiki-mcp/<account-hash>/`, mimo repozitář. Adresáře mají oprávnění 0700, soubory 0600; zvolené existující úložiště musí být soukromé. Účet, reprezentace, původní obsah a verze parseru/OCR konfigurace oddělují záznamy. Vazba na přečtené stránky umožňuje předmětové hledání i v přílohách uložených ve společném namespace. Server odmítá cizí URL, jiné wiki akce, nebezpečné lokální cesty a symlinky. Externí odkazy vrací jako odkazy.
 
-Výchozí TTL: katalog/index 24 h, stránky a originály příloh 1 h, hledání 5 min. `refresh=true` vynutí obnovu tam, kde jej nástroj nabízí. První čtení po spuštění nebo změně účtu vyžaduje síť a úspěšné přihlášení i při naplněné cache. Při výpadku sítě v ověřené relaci může server vrátit označenou starší kopii. Zamítnutí přístupu zneplatní záznam o daném materiálu v cache. Čerstvá cache se v rámci TTL nemusí znovu dotazovat na změny oprávnění.
+Výchozí TTL: katalog/index 24 h, stránky a originály příloh 1 h, hledání 5 min. `refresh=true` vynutí obnovu tam, kde jej nástroj nabízí. První čtení po spuštění nebo změně účtu vyžaduje síť a úspěšné přihlášení i při naplněné cache. Při výpadku sítě v ověřené relaci může server vrátit označenou starší kopii. Při zamítnutí přístupu nebo nenalezení stránky server odstraní její uloženou kopii i diskusi a skryje úryvky ve vyhledávání do dalšího úspěšného načtení zdroje. Čerstvá cache se v rámci TTL nemusí znovu dotazovat na změny oprávnění.
 
-Limity: 1 HTTP požadavek/s, HTML 5 MiB, příloha 50 MiB, seznam do 50 položek, textový blok do 30 000 znaků. Široké hledání wiki může stáhnout mnoho výsledků najednou; MCP stránkuje získaný seznam lokálně. Místní OCR index má limit 5000 záznamů a pokrývá pouze získané texty.
+Před použitím originálu server ověří velikost a SHA-256. Pro čtení, vykreslení a kontrolu přepisu používá ověřenou dočasnou kopii. Pokud soubor chybí nebo se změnil, vyžádá nový. Při výpadku sítě vrátí v takovém případě chybu.
+
+Výchozí interval je 1 sekunda mezi HTTP požadavky. Při HTTP 429 server respektuje `Retry-After`. Maximální velikost HTML je 5 MiB a přílohy 50 MiB. Seznam vrací do 50 položek. Samotné pole `markdown` stránky nebo `text` přílohy má nejvýše 30 000 znaků na volání. Ručně ukládaný přepis má limit 100 000 znaků. Delší automaticky získaný text lze celý číst po částech, ale do místního indexu se neuloží. Výsledek na to upozorní v `metadata.partial` a `warnings`. Široké hledání wiki může stáhnout mnoho výsledků najednou; MCP stránkuje získaný seznam lokálně. Místní OCR index má limit 5000 záznamů a pokrývá pouze získané texty.
 
 Volby prostředí a aliasy jsou v [.env.example](.env.example). `FITWIKI_DATA_DIR` nastaví soukromý datový adresář; `FITWIKI_REQUEST_INTERVAL`, `FITWIKI_PAGE_TTL`, `FITWIKI_INDEX_TTL`, `FITWIKI_SEARCH_TTL` a `FITWIKI_OCR_LANGUAGES` upraví chování. Server cookies neukládá a `.env` nepřepisuje.
 
@@ -158,7 +175,7 @@ Volby prostředí a aliasy jsou v [.env.example](.env.example). `FITWIKI_DATA_DI
 .venv/bin/python scripts/live_smoke.py --live --mode legacy
 ```
 
-Běžné testy jsou offline a používají syntetické fixtures. Live test využije aktivní zdroj údajů a vypisuje jen technická metadata.
+Běžné testy jsou offline a používají syntetické fixtures. Live test využije aktivní zdroj údajů a prázdnou dočasnou cache. Kontroluje čerstvost výsledků i následný zásah cache a vypisuje jen technická metadata.
 
 Při `KEYRING_ERROR` zkontroluj dostupnost a odemčení klíčenky. Po `IDENTITY_CHANGED` opakuj požadavek bez kurzoru. Po odmítnutí hesla se server s toutéž konfigurací nepřihlašuje opakovaně. Zopakuj `login` nebo oprav explicitní údaje a restartuj klienta.
 

@@ -154,3 +154,8 @@ def test_comments_tool_and_resource_over_mcp(service, monkeypatch):
             assert invalid.is_error
 
     anyio.run(run)
+
+
+def test_discussion_with_unrecognized_entries_is_not_empty():
+    with pytest.raises(WikiError, match="PARSE_ERROR"):
+        parse_comments(HTML.replace('class="hentry"', 'class="other"'), URL, PAGE)

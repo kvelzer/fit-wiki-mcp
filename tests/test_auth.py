@@ -45,6 +45,7 @@ def store(tmp_path, monkeypatch):
     for prefix in ("COURSES", "FITWIKI"):
         for key in ("USERNAME", "PASSWORD"):
             monkeypatch.delenv(f"{prefix}_{key}", raising=False)
+    (tmp_path / "empty.env").touch(mode=0o600)
     monkeypatch.setenv("FITWIKI_ENV_FILE", str(tmp_path / "empty.env"))
     monkeypatch.setenv("FITWIKI_REQUEST_INTERVAL", "0")
     monkeypatch.setenv("FITWIKI_DATA_DIR", str(tmp_path / "data"))
@@ -277,3 +278,41 @@ def test_logout_works_even_with_broken_override(store, monkeypatch, capsys):
     assert run(["logout"], store=store) == 0
     assert not store.revision() and store._backend.value is None
     assert ".env" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("damaged", [None, "invalid json", "x" * 257])
+def test_logout_removes_orphaned_credential(store, damaged):
+    store.save("synthetic", "example")
+    if damaged:
+        store.path.write_text(damaged)
+    else:
+        store.path.unlink()
+    assert store.clear()
+    assert store._backend.value is None and not store.revision()
+    store._backend.locked = True
+    with pytest.raises(WikiError, match="KEYRING_ERROR"):
+        store.clear()
+
+
+def test_explicit_missing_file_never_falls_through_to_keyring(store, tmp_path, monkeypatch):
+    store.save("synthetic", "dummy")
+    monkeypatch.setenv("FITWIKI_ENV_FILE", str(tmp_path / "missing.env"))
+    with pytest.raises(WikiError, match="CONFIG_ERROR"):
+        Runtime(store=store).status()
+    monkeypatch.setenv("FITWIKI_USERNAME", "synthetic")
+    monkeypatch.setenv("FITWIKI_PASSWORD", "dummy")
+    assert Config.from_env().source == "environment"
+
+
+def test_reject_data_root_symlinks_and_nonfinite_pacing(store, tmp_path, monkeypatch):
+    for bad in ["nan", "inf", "-inf"]:
+        monkeypatch.setenv("FITWIKI_REQUEST_INTERVAL", bad)
+        with pytest.raises(WikiError, match="CONFIG_ERROR"):
+            Config.from_env()
+    monkeypatch.delenv("FITWIKI_REQUEST_INTERVAL")
+    link = tmp_path / "link"
+    link.symlink_to(tmp_path, target_is_directory=True)
+    for path in (link, link / "data"):
+        monkeypatch.setenv("FITWIKI_DATA_DIR", str(path))
+        with pytest.raises(WikiError, match="STORAGE_ERROR"):
+            Config.from_env()

@@ -281,3 +281,67 @@ def test_reject_unexpected_login_fields_before_credentials_leave():
     with pytest.raises(WikiError, match="INVALID_URL"):
         c.login()
     assert len(s.calls) == 1
+
+
+def test_real_session_skips_intermediate_redirect_body():
+    import io
+
+    class Adapter(requests.adapters.BaseAdapter):
+        def send(self, request, **kwargs):
+            result = requests.Response()
+            result.url, result.request = request.url, request
+            if request.url.endswith("/first"):
+                result.status_code = 302
+                result.headers["Location"] = "/second"
+                result.raw = io.BytesIO(b"x" * 256)
+                self.redirect = result
+            else:
+                result.status_code = 200
+                result.raw = io.BytesIO(b"ok")
+            return result
+
+        def close(self):
+            pass
+
+    session = requests.Session()
+    adapter = Adapter()
+    session.mount("https://", adapter)
+    c = WikiClient(Config(request_interval=0), session)
+    assert c._send("GET", "https://fit-wiki.cz/first", limit=8).body == b"ok"
+    assert adapter.redirect.raw.closed and not adapter.redirect.content
+    c.close()
+
+
+@pytest.mark.parametrize("header", ["60", "Thu, 01 Jan 1970 00:01:00 GMT"])
+def test_rate_limit_applies_to_following_operations(header, monkeypatch):
+    from types import SimpleNamespace
+
+    now = [0.0]
+    clock = SimpleNamespace(
+        monotonic=lambda: now[0], time=lambda: 0.0, sleep=lambda _: pytest.fail("unexpected sleep")
+    )
+    monkeypatch.setattr("fitwiki_mcp.client.time", clock)
+    c, s = client([Response(status=429, headers={"Retry-After": header}), Response("ok")])
+    for now[0] in [0, 59]:
+        with pytest.raises(WikiError, match="RATE_LIMITED"):
+            c._send("GET", "https://fit-wiki.cz/obsah")
+    assert len(s.calls) == 1
+    now[0] = 60
+    assert c._send("GET", "https://fit-wiki.cz/obsah").text == "ok"
+
+
+def test_skip_out_of_budget_interval(monkeypatch):
+    c = WikiClient(Config(request_interval=100), Session([Response("ok")]))
+    monkeypatch.setattr("fitwiki_mcp.client.time.sleep", lambda _: pytest.fail("unexpected sleep"))
+    c._send("GET", "https://fit-wiki.cz/obsah")
+    with pytest.raises(WikiError, match="UPSTREAM_UNAVAILABLE"):
+        c._send("GET", "https://fit-wiki.cz/obsah")
+
+
+def test_code_samples_are_not_template_state():
+    assert (
+        html_state(
+            '<body class="mode_show"><pre>mode_denied mode_notfound id="dw__login" ACT="denied"</pre></body>'
+        )
+        == "ok"
+    )

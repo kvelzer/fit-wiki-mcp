@@ -4,7 +4,9 @@
 import os
 from pathlib import Path
 
-os.environ.setdefault("FITWIKI_ENV_FILE", str(Path(__file__).resolve().with_name(".env")))
+checkout_env = Path(__file__).resolve().with_name(".env")
+if checkout_env.is_file():
+    os.environ.setdefault("FITWIKI_ENV_FILE", str(checkout_env))
 
 from fitwiki_mcp.server import main  # noqa: E402
 

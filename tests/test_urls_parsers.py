@@ -145,3 +145,22 @@ def test_parse_search_extracts_bootstrap3_snippet_class():
     results = parse_search(html, "https://fit-wiki.cz/doku.php", "škola:předměty:bi-test")
     assert len(results) == 1
     assert results[0]["snippet"] == "Matched zkouška text"
+
+
+def test_broken_search_row_is_not_zero_results():
+    base = page_url("škola")
+    for row in ('<div class="search_fullpage_result">missing link</div>', "<div>changed</div>"):
+        with pytest.raises(WikiError, match="PARSE_ERROR"):
+            parse_search(f'<div class="search_fulltextresult">{row}</div>', base, "škola")
+    assert parse_search('<div class="nothing">Empty</div>', base, "škola") == []
+
+
+def test_markdown_retains_labels_and_safe_anchors():
+    base = page_url("škola:test")
+    html = """<div class="page"><a href="?do=edit">Label</a>
+    <a href="#section">Section</a> <a href="/škola/other#target">Other</a>
+    <a href="https://example.org/#outside">Reference</a></div>"""
+    text = parse_page(html, base, "škola:test")["markdown"]
+    assert "Label" in text and "do=edit" not in text
+    assert base + "#section" in text and page_url("škola:other") + "#target" in text
+    assert "https://example.org/#outside" in text

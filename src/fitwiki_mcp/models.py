@@ -44,6 +44,8 @@ class Page(Model):
     total_chars: int
     sections: list[dict[str, Any]]
     links: list[dict[str, Any]]
+    links_total: int
+    next_links_cursor: str | None
     next_cursor: str | None
     metadata: Metadata
 
@@ -63,7 +65,23 @@ class Attachment(Model):
     metadata: Metadata
 
 
+class PageSource(Model):
+    page: int
+    method: str
+    model: str | None
+    verified: Literal[False]
+    needs_vision: bool
+    warnings: list[str]
+
+
 class AttachmentText(Attachment):
+    end_page: int
+    total_chars: int
+    next_page: int | None
+    needs_vision: bool
+    verified: Literal[False]
+    warnings: list[str]
+    page_sources: list[PageSource]
     page: int
     page_count: int
     text: str
@@ -73,6 +91,7 @@ class AttachmentText(Attachment):
 
 
 class MaterialImage(Attachment):
+    region: list[float] | None
     page: int
     width: int
     height: int
@@ -84,9 +103,10 @@ class Transcription(Model):
     source_hash: str
     source_url: str
     page: int
-    text: str
+    total_chars: int
+    metadata: Metadata
     method: str
-    verified: bool
+    verified: Literal[False]
     partial: bool
     warnings: list[str]
 

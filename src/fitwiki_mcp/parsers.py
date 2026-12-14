@@ -53,6 +53,20 @@ def link_item(href: str, title: str, base: str) -> dict | None:
     return item
 
 
+def _markdown_target(element: Tag, attr: str, item: dict | None, base: str) -> None:
+    raw = element[attr]
+    if raw.startswith("#"):
+        element[attr] = urljoin(base, raw)
+    elif item:
+        target = item["url"]
+        if item.get("anchor"):
+            target += "#" + urlsplit(raw).fragment
+        element[attr] = target
+    else:
+        # Keep visible labels but never revive a rejected wiki action in Markdown.
+        del element[attr]
+
+
 def parse_courses(html: str, base: str) -> list[dict]:
     _, root = content_root(html)
     courses = {}
@@ -131,11 +145,7 @@ def parse_page(html: str, base: str, ident: str) -> dict:
                     item["section_id"] = stack[-1][1] if stack else None
                     links.append(item)
                     seen.add(key)
-            element["href"] = (
-                item["url"]
-                if item and item["kind"] == "external"
-                else urljoin(base, element["href"])
-            )
+            _markdown_target(element, "href", item, base)
         if element.name == "img" and element.get("src"):
             source = urljoin(base, element["src"])
             item = link_item(source, element.get("alt", ""), base)
@@ -145,7 +155,7 @@ def parse_page(html: str, base: str, ident: str) -> dict:
                     item["section_id"] = stack[-1][1] if stack else None
                     links.append(item)
                     seen.add(key)
-            element["src"] = source
+            _markdown_target(element, "src", item, base)
     markdown = (
         Converter(heading_style="ATX", bullets="-", code_language="").convert(str(root)).strip()
     )
@@ -209,13 +219,16 @@ def parse_search(html: str, base: str, scope: str) -> list[dict]:
             return []
         raise WikiError("PARSE_ERROR", "Fulltext results container was not found.")
     results, seen = [], set()
-    for element in container.select(".search_fullpage_result"):
+    rows = container.select(".search_fullpage_result")
+    if not rows and not container.select_one(".nothing") and container.get_text(strip=True):
+        raise WikiError("PARSE_ERROR", "Unrecognized fulltext results layout.")
+    for element in rows:
         link = element.select_one("a.wikilink1[href], .search_snippet + a[href], a[href]")
         if link is None:
-            continue
+            raise WikiError("PARSE_ERROR", "A fulltext result has no link.")
         item = link_item(link["href"], link.get_text(" ", strip=True), base)
         if not item or item["kind"] != "page":
-            continue
+            raise WikiError("PARSE_ERROR", "A fulltext result has no recognizable page.")
         ident = identity(item["id"])
         if not (ident == scope or ident.startswith(scope + ":")) or ident in seen:
             continue
@@ -243,6 +256,11 @@ def parse_comments(html: str, base: str, ident: str) -> dict:
             raise WikiError("PARSE_ERROR", "Unrecognized wiki discussion container.")
         return {"page_id": ident, "source_url": base, "discussion_available": False, "items": []}
     entries = wrapper.select(".hentry")
+    if any(
+        not node.find_parent(class_="hentry")
+        for node in wrapper.select(".comment_head, .comment_body")
+    ):
+        raise WikiError("PARSE_ERROR", "Discussion content outside a recognizable comment.")
     by_node, comments, seen_ids = {}, [], set()
     for entry in entries:
         header = next(
@@ -313,7 +331,7 @@ def parse_comments(html: str, base: str, ident: str) -> dict:
                             }
                         )
                     seen.add(key)
-            element[attr] = item["url"] if item else urljoin(base, element[attr])
+            _markdown_target(element, attr, item, base)
         markdown = Converter(heading_style="ATX", bullets="-").convert(str(clean)).strip()
         comments.append(
             {

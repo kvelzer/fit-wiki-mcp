@@ -1,6 +1,7 @@
 """Explicit configuration; importing this module never logs or rewrites credentials."""
 
 import hashlib
+import math
 import os
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -40,6 +41,7 @@ class Config:
 
     @classmethod
     def from_env(cls, env_file: Path | None = None) -> "Config":
+        required = env_file is not None or bool(os.environ.get("FITWIKI_ENV_FILE"))
         if env_file is None:
             explicit = os.environ.get("FITWIKI_ENV_FILE")
             checkout = Path(__file__).resolve().parents[2]
@@ -83,14 +85,26 @@ class Config:
             return "none", "", ""
 
         source, username, password = credentials()
+        if required and source == "none" and (env_file is None or not env_file.is_file()):
+            raise WikiError(
+                "CONFIG_ERROR", "Explicit environment file not found. Check FITWIKI_ENV_FILE."
+            )
         try:
+            data_dir = (
+                Path(get("FITWIKI_DATA_DIR", str(Path.home() / ".cache" / "fitwiki-mcp")))
+                .expanduser()
+                .absolute()
+            )
+            if ".." in data_dir.parts or any(p.is_symlink() for p in (data_dir, *data_dir.parents)):
+                raise WikiError(
+                    "STORAGE_ERROR",
+                    "Refusing parent traversal or symbolic links in FITWIKI_DATA_DIR.",
+                )
             result = cls(
                 source=source,
                 username=username,
                 password=password,
-                data_dir=Path(get("FITWIKI_DATA_DIR", str(Path.home() / ".cache" / "fitwiki-mcp")))
-                .expanduser()
-                .resolve(),
+                data_dir=data_dir,
                 request_interval=float(get("FITWIKI_REQUEST_INTERVAL", "1")),
                 page_ttl=int(get("FITWIKI_PAGE_TTL", "3600")),
                 index_ttl=int(get("FITWIKI_INDEX_TTL", "86400")),
@@ -98,7 +112,8 @@ class Config:
                 ocr_languages=get("FITWIKI_OCR_LANGUAGES", "ces+eng"),
             )
             if (
-                result.request_interval < 0
+                not math.isfinite(result.request_interval)
+                or result.request_interval < 0
                 or min(result.page_ttl, result.index_ttl, result.search_ttl) < 0
             ):
                 raise ValueError

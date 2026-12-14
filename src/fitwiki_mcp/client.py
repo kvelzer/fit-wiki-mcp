@@ -4,6 +4,7 @@ import re
 import threading
 import time
 from dataclasses import dataclass
+from email.utils import parsedate_to_datetime
 from urllib.parse import parse_qs, urljoin, urlsplit
 
 import requests
@@ -27,17 +28,40 @@ class Response:
 
 
 def html_state(text: str) -> str:
-    if (
-        re.search(r'ACT["\s]*[:=]\s*["\']notFound', text)
-        or "mode_notfound" in text
-        or re.search(r'<body\b[^>]*\bclass=["\'][^"\']*\bnotFound\b', text)
-    ):
-        return "missing"
-    if re.search(r'ACT["\s]*[:=]\s*["\']denied', text) or "mode_denied" in text:
-        return "login" if re.search(r'id=["\']dw__login["\']', text) else "denied"
-    if re.search(r'id=["\']dw__login["\']', text):
+    # Match template state, not words quoted in wiki content or code examples.
+    soup = BeautifulSoup(text, "html.parser")
+    if soup.select_one("form#dw__login"):
         return "login"
+    root = soup.body or soup.find(True)
+    classes = set(root.get("class", [])) if root else set()
+    if classes & {"mode_notfound", "notFound"}:
+        return "missing"
+    if "mode_denied" in classes:
+        return "denied"
+    for script in soup.select("script"):
+        data = script.string or ""
+        if re.search(r"\bJSINFO\s*=", data):
+            match = re.search(r"""\bACT["']?\s*[:=]\s*["'](notFound|denied)["']""", data)
+            if match:
+                return "missing" if match[1] == "notFound" else "denied"
     return "ok"
+
+
+def _skip_redirect_body(response: requests.Response, **kwargs) -> None:
+    # Requests builds Response.next even with allow_redirects=False. Its redirect
+    # resolver would read the entire intermediate body before _send sees it.
+    if response.is_redirect:
+        response.close()
+        response._content = b""
+
+
+def _retry_delay(header: str) -> float:
+    try:
+        if header.strip().isdigit():
+            return max(1, int(header))
+        return max(1, parsedate_to_datetime(header).timestamp() - time.time())
+    except (ValueError, TypeError, OSError, OverflowError):
+        return 1
 
 
 def validate_request(
@@ -91,7 +115,8 @@ class WikiClient:
         self.session.headers.update({"User-Agent": f"fitwiki-mcp/{__version__}"})
         self.lock = threading.RLock()
         self.authenticated = False
-        self._last_request = 0.0
+        self._last_request = float("-inf")
+        self._retry_at = 0.0
         self.outcome = "untested"
         self.closed = False
 
@@ -119,7 +144,18 @@ class WikiClient:
             try:
                 for redirect in range(6):
                     validate_request(verb, current, params if redirect == 0 else None, payload)
-                    pause = self.config.request_interval - (time.monotonic() - self._last_request)
+                    now = time.monotonic()
+                    if now < self._retry_at:
+                        raise WikiError(
+                            "RATE_LIMITED",
+                            "Waiting for the FIT Wiki retry interval.",
+                            retryable=True,
+                        )
+                    pause = self.config.request_interval - (now - self._last_request)
+                    if now + pause >= deadline:
+                        raise WikiError(
+                            "UPSTREAM_UNAVAILABLE", "Request time budget exceeded.", retryable=True
+                        )
                     if pause > 0:
                         time.sleep(pause)
                     if time.monotonic() >= deadline:
@@ -132,7 +168,11 @@ class WikiClient:
                         current,
                         data=payload,
                         params=params if redirect == 0 else None,
-                        timeout=(10, 20),
+                        hooks={"response": _skip_redirect_body},
+                        timeout=(
+                            min(10, deadline - self._last_request),
+                            min(20, deadline - self._last_request),
+                        ),
                         stream=True,
                         allow_redirects=False,
                     ) as response:
@@ -142,7 +182,8 @@ class WikiClient:
                                 verb, payload = "GET", None
                             continue
                         if response.status_code == 429:
-                            # Do not block an MCP call for an unbounded Retry-After.
+                            delay = _retry_delay(response.headers.get("Retry-After", ""))
+                            self._retry_at = time.monotonic() + min(delay, 1e15)
                             raise WikiError(
                                 "RATE_LIMITED", "FIT Wiki rate limit; retry later.", retryable=True
                             )
@@ -178,7 +219,7 @@ class WikiClient:
                             chunks.append(chunk)
                         return Response(
                             b"".join(chunks),
-                            response.headers.get("Content-Type", "").split(";")[0],
+                            response.headers.get("Content-Type", "").split(";")[0].strip().lower(),
                             response.url,
                         )
                 raise WikiError("UPSTREAM_ERROR", "Too many wiki redirects.")

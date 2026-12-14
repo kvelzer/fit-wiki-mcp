@@ -60,20 +60,31 @@ class CredentialStore:
             # Backends can include arbitrary secret values in exceptions.
             raise _unavailable() from None
 
-    def _state(self) -> str:
+    def _has_state_file(self) -> bool:
         if not self.root.exists() and not self.root.is_symlink():
-            return ""
+            return False
         private_dir(self.root)
         try:
             info = self.path.lstat()
         except FileNotFoundError:
-            return ""
-        if not stat.S_ISREG(info.st_mode) or info.st_mode & 0o077 or info.st_size > 256:
+            return False
+        if not stat.S_ISREG(info.st_mode) or info.st_mode & 0o077:
             raise WikiError("STORAGE_ERROR", "Unsafe keyring state file.")
+        return True
+
+    def _state(self) -> str:
+        if not self._has_state_file():
+            return ""
         try:
-            value = json.loads(self.path.read_bytes())["revision"]
+            with self.path.open("rb") as file:
+                data = file.read(257)
+            if len(data) > 256:
+                raise ValueError
+            value = json.loads(data)["revision"]
             if isinstance(value, str) and re.fullmatch(r"[a-f0-9]{32}|pending", value):
                 return value
+        except FileNotFoundError:
+            return ""
         except (ValueError, KeyError, TypeError):
             pass
         raise WikiError("STORAGE_ERROR", "Invalid keyring state file.")
@@ -135,13 +146,15 @@ class CredentialStore:
 
     def clear(self) -> bool:
         with self._writer():
-            if not self._state():
-                return False
+            # A missing/damaged marker does not prove that the OS credential is gone.
+            # Still reject symlinks, non-regular files and unsafe permissions.
+            self._has_state_file()
             # Revoke first, even if the keyring is locked. Another logout retries deletion.
             atomic_json(self.path, {"revision": "pending"})
-            if self._invoke("get_password") is not None:
+            present = self._invoke("get_password") is not None
+            if present:
                 self._invoke("delete_password")
                 if self._invoke("get_password") is not None:
                     raise _unavailable()
             self.path.unlink()
-            return True
+            return present

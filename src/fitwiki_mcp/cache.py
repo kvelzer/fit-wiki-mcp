@@ -5,11 +5,12 @@ import json
 import os
 import tempfile
 import time
+from contextlib import contextmanager
 from pathlib import Path
 
 from .errors import WikiError
 
-CACHE_VERSION = 2
+CACHE_VERSION = 3
 
 
 def private_dir(path: Path) -> Path:
@@ -42,8 +43,26 @@ class Cache:
     def __init__(self, root: Path):
         self.root = private_dir(root)
 
+    @contextmanager
+    def updating(self):
+        # Serialize short multi-entry changes between stdio processes, never HTTP.
+        if os.name != "posix":
+            yield
+            return
+        import fcntl
+
+        private_dir(self.root)
+        fd = os.open(self.root / ".update.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            yield
+        finally:
+            os.close(fd)
+
     def path(self, key: str) -> Path:
-        digest = hashlib.sha256(f"{CACHE_VERSION}:{key}".encode()).hexdigest()
+        # Keep the original media catalogue across HTML parser upgrades.
+        version = 2 if key.startswith("attachment:") else CACHE_VERSION
+        digest = hashlib.sha256(f"{version}:{key}".encode()).hexdigest()
         return self.root / f"{digest}.json"
 
     def get(self, key: str) -> dict | None:

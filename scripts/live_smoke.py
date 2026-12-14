@@ -5,6 +5,7 @@ import argparse
 import json
 import os
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -15,20 +16,28 @@ from mcp.client.stdio import StdioServerParameters
 ROOT = Path(__file__).resolve().parents[1]
 
 
-async def run(mode: str) -> dict:
+async def run(mode: str, data_dir: str) -> dict:
     start = time.monotonic()
     params = StdioServerParameters(
-        command=sys.executable, args=[str(ROOT / "mcp_server.py")], cwd=ROOT, env=dict(os.environ)
+        command=sys.executable,
+        args=[str(ROOT / "mcp_server.py")],
+        cwd=ROOT,
+        env={**os.environ, "FITWIKI_DATA_DIR": data_dir},
     )
     report = {"transport": "stdio", "mode": mode}
     async with Client(params, mode=mode, read_timeout_seconds=120) as client:
         report["protocol"] = client.protocol_version
-        report["tools"] = len((await client.list_tools()).tools)
+        tools = {tool.name: tool for tool in (await client.list_tools()).tools}
+        report["tools"] = len(tools)
+        assert "partial" in tools["save_transcription"].input_schema["required"]
+        assert tools["save_transcription"].annotations.open_world_hint
 
         async def call(name, **kwargs):
             result = await client.call_tool(name, kwargs)
             if result.is_error:
                 raise RuntimeError(f"{name}: {result.content[0].text}")
+            if "metadata" in result.structured_content:
+                assert result.structured_content["metadata"]["stale"] is False
             return result
 
         status = (await call("auth_status")).structured_content
@@ -61,6 +70,7 @@ async def run(mode: str) -> dict:
         for cid in ["BI-DBS", "BI-AG1", variant]:
             index = (await call("get_course_index", course_id=cid)).structured_content
             page = (await call("get_page", page_id=index["course"]["course_id"])).structured_content
+            assert bool(page["next_links_cursor"]) == (len(page["links"]) < page["links_total"])
             summaries.append(
                 {
                     "course_id": index["course"]["course_id"],
@@ -84,6 +94,8 @@ async def run(mode: str) -> dict:
         aid = "škola:předměty:bi-dbs:zadani-a-zverejneno.pdf"
         material = (await call("download_attachment", attachment_id=aid)).structured_content
         text = (await call("read_attachment", attachment_id=aid, mode="native")).structured_content
+        assert text["page_sources"][0]["page"] == 1
+        assert text["next_page"] == (2 if text["page_count"] > 1 else None)
         rendered = await call("get_material_image", attachment_id=aid)
         assert any(c.type == "image" for c in rendered.content)
         report["attachment"] = {
@@ -132,4 +144,11 @@ if __name__ == "__main__":
     parser.add_argument("--live", action="store_true", required=True)
     parser.add_argument("--mode", choices=["auto", "legacy"], default="auto")
     args = parser.parse_args()
-    print(json.dumps(anyio.run(run, args.mode), ensure_ascii=False, indent=2))
+    with tempfile.TemporaryDirectory(prefix="fitwiki-smoke-") as directory:
+        print(
+            json.dumps(
+                anyio.run(run, args.mode, str(Path(directory).resolve())),
+                ensure_ascii=False,
+                indent=2,
+            )
+        )
